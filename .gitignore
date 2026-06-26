@@ -1,0 +1,10 @@
+# SECRETS — never commit
+.env
+*.env
+.env.*
+# python / cruft
+__pycache__/
+*.pyc
+*.bak.*
+*.log
+all_tasks.log

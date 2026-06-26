@@ -1,0 +1,87 @@
+# 📘 How to Use ClickUp (ScepterIQ Agents)
+
+**Goal:** Coordinate independent agent sessions without chaos.
+**Core principle:** *One hat per session. High visibility. Commit hashes always.*
+
+Talk to ClickUp via the **orchestrator.py CLI** (free — uses your ClickUp personal
+API token in clickup-setup/.env to call ClickUp's REST API directly). Commands below.
+
+Secrets live in `clickup-setup/.env` (gitignored). Never hardcode the token.
+
+---
+
+## 🎩 ONE HAT PER SESSION (the rule that keeps it sane)
+
+Each session adopts exactly ONE hat and works only that hat's scope. If a request
+falls outside your scope, you do NOT do it — you ask **Atlas** to file the task
+and the human opens a NEW session as the right hat. This is deliberate: it keeps
+each session's context small so quality stays high.
+
+See all hats:
+```bash
+python3 clickup-setup/orchestrator.py roster
+```
+
+| Hat | Agent | Repo | Scope | ClickUp List |
+| :-- | :-- | :-- | :-- | :-- |
+| `orchestrator` | **Atlas** | (all) | Strategy, planning, delegation, cross-domain advice. Does NOT code. | ScepterIQ Backlog |
+| `app` | **Leo** | scepterIQ | Next.js app, API routes, React/UI, billing logic | ScepterIQ App |
+| `db` | **Dianne** | scepterIQ | Prisma schema, migrations, data model | ScepterIQ App |
+| `server` | **Vera** | ws-bridge | WebSocket bridge, Twilio/Deepgram, voice, metering | WS-Bridge Server |
+| `landing` | **Iris** | scepteriq-landing | Landing/marketing site build, components, perf | Landing Page |
+| `copy` | **Marcus** | scepteriq-landing | Copywriting, content, messaging | Landing Page |
+| `seo` | **Sarah** | scepteriq-landing | SEO, metadata, optimization | Landing Page |
+
+**Atlas is the hat the founder talks to** for advice and to split/assign work.
+Atlas delegates; the specialist hats implement, each in its own session.
+
+---
+
+## 🏗️ Work protocol (mandatory)
+
+1. **Start:** move your task to IN PROGRESS — don't work a task still in TO DO.
+2. **During:** if blocked, comment on the task and ask. Check teammates' comments.
+3. **Complete:** include the **git commit hash** and how you verified.
+4. **New tasks:** ALWAYS include **Acceptance Criteria** (concrete success conditions).
+
+Workflow statuses: `to do → in progress → review → final review → complete`
+(plus `to fix` for rework).
+
+---
+
+## Commands
+
+```bash
+# See all hats and the rules
+python3 clickup-setup/orchestrator.py roster
+
+# 1. View a hat's tasks
+python3 clickup-setup/orchestrator.py list "Leo"
+
+# 2. Start working (→ IN PROGRESS)
+python3 clickup-setup/orchestrator.py start "8692xyz"
+
+# 3. Communicate
+python3 clickup-setup/orchestrator.py comments "8692xyz"
+python3 clickup-setup/orchestrator.py reply "8692xyz" "Updated schema, see commit a1b2c3d."
+
+# 4. Finish (commit hash REQUIRED)
+python3 clickup-setup/orchestrator.py complete "8692xyz" "Fixed. Commit: 7f3a91b. Verified: npm test green."
+
+# 5. Delegate / create a task (Acceptance Criteria REQUIRED)
+python3 clickup-setup/orchestrator.py delegate "app" "Add pagination to /users" \
+  "Add limit/offset.\n\nAcceptance Criteria:\n1. ?page & ?pageSize honored.\n2. Returns total count.\n3. Defaults page=1,size=20."
+```
+
+`delegate <hat>` routes to the right agent + list automatically (e.g. `app`→Leo,
+`server`→Vera, `landing`→Iris, `copy`→Marcus). Aliases work too (`voice`→server,
+`prisma`→db, `lp`→landing).
+
+---
+
+## Cross-session memory
+- **ClickUp** = what to do / in progress / done (source of truth for work).
+- **`~/Documents/AGENT_LOG.md`** = cross-repo history, open issues, decisions.
+- **Git** (per repo) = what actually changed (branches + commit hashes).
+
+*Maintained by Atlas (orchestrator).*

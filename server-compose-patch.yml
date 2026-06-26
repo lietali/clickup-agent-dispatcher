@@ -1,0 +1,151 @@
+services:
+  # ─── Next.js App ───
+  scepteriq:
+    build:
+      context: ./scepterIQ
+      dockerfile: ../Dockerfile.nextjs
+      args:
+        NEXT_PUBLIC_CLERK_PUBLISHABLE_KEY: ${NEXT_PUBLIC_CLERK_PUBLISHABLE_KEY}
+        NEXT_PUBLIC_APP_URL: ${NEXT_PUBLIC_APP_URL}
+        NEXT_PUBLIC_CLERK_SIGN_IN_URL: ${NEXT_PUBLIC_CLERK_SIGN_IN_URL:-/sign-in}
+        NEXT_PUBLIC_CLERK_SIGN_UP_URL: ${NEXT_PUBLIC_CLERK_SIGN_UP_URL:-/sign-up}
+        NEXT_PUBLIC_CLERK_AFTER_SIGN_IN_URL: ${NEXT_PUBLIC_CLERK_AFTER_SIGN_IN_URL:-/dashboard}
+        NEXT_PUBLIC_CLERK_AFTER_SIGN_UP_URL: ${NEXT_PUBLIC_CLERK_AFTER_SIGN_UP_URL:-/dashboard}
+        NEXT_PUBLIC_GA_MEASUREMENT_ID: ${NEXT_PUBLIC_GA_MEASUREMENT_ID}
+        NEXT_PUBLIC_POSTHOG_KEY: ${NEXT_PUBLIC_POSTHOG_KEY}
+        NEXT_PUBLIC_POSTHOG_HOST: ${NEXT_PUBLIC_POSTHOG_HOST:-https://us.i.posthog.com}
+        NEXT_PUBLIC_SENTRY_DSN: ${NEXT_PUBLIC_SENTRY_DSN}
+    container_name: scepteriq
+    deploy:
+      resources:
+        limits:
+          memory: 1500M
+          cpus: '1.5'
+    environment:
+      - NODE_ENV=production
+      - DATABASE_URL=${DATABASE_URL}
+      - REDIS_URL=${REDIS_URL}
+      - NEXT_PUBLIC_CLERK_PUBLISHABLE_KEY=${NEXT_PUBLIC_CLERK_PUBLISHABLE_KEY}
+      - CLERK_SECRET_KEY=${CLERK_SECRET_KEY}
+      - CLERK_WEBHOOK_SECRET=${CLERK_WEBHOOK_SECRET}
+      - DEEPGRAM_API_KEY=${DEEPGRAM_API_KEY}
+      - GEMINI_API_KEY=${GEMINI_API_KEY}
+      - NEXT_PUBLIC_APP_URL=${NEXT_PUBLIC_APP_URL}
+      - WEBSOCKET_PROXY_URL=${WEBSOCKET_PROXY_URL}
+      - TWILIO_ACCOUNT_SID=${TWILIO_ACCOUNT_SID}
+      - TWILIO_AUTH_TOKEN=${TWILIO_AUTH_TOKEN}
+      - PROXY_INTERNAL_API_KEY=${PROXY_INTERNAL_API_KEY}
+      # Phase 1 Task 2 — role-scoped internal keys.
+      - BRIDGE_TO_APP_KEY=${BRIDGE_TO_APP_KEY}
+      - ADMIN_INTERNAL_KEY=${ADMIN_INTERNAL_KEY}
+      - WS_JWT_SECRET=${WS_JWT_SECRET}
+      - CRON_SECRET=${CRON_SECRET}
+      - BRIDGE_AUTH_LEGACY_FALLBACK=${BRIDGE_AUTH_LEGACY_FALLBACK:-false}
+      - RATE_LIMIT_FAIL_MODE=${RATE_LIMIT_FAIL_MODE:-open}
+      # Phase 1 Task 7 — Twilio bypass flags must be false in prod.
+      - TWILIO_DEV_BYPASS=${TWILIO_DEV_BYPASS:-false}
+      - TWILIO_TEST_MODE=${TWILIO_TEST_MODE:-false}
+      - NEXT_PUBLIC_CLERK_SIGN_IN_URL=${NEXT_PUBLIC_CLERK_SIGN_IN_URL:-/sign-in}
+      - NEXT_PUBLIC_CLERK_SIGN_UP_URL=${NEXT_PUBLIC_CLERK_SIGN_UP_URL:-/sign-up}
+      - NEXT_PUBLIC_CLERK_AFTER_SIGN_IN_URL=${NEXT_PUBLIC_CLERK_AFTER_SIGN_IN_URL:-/dashboard}
+      - NEXT_PUBLIC_CLERK_AFTER_SIGN_UP_URL=${NEXT_PUBLIC_CLERK_AFTER_SIGN_UP_URL:-/dashboard}
+      - NEXT_PUBLIC_GA_MEASUREMENT_ID=${NEXT_PUBLIC_GA_MEASUREMENT_ID}
+      - NEXT_PUBLIC_POSTHOG_KEY=${NEXT_PUBLIC_POSTHOG_KEY}
+      - NEXT_PUBLIC_POSTHOG_HOST=${NEXT_PUBLIC_POSTHOG_HOST:-https://us.i.posthog.com}
+      - NEXT_PUBLIC_SENTRY_DSN=${NEXT_PUBLIC_SENTRY_DSN}
+      - SENTRY_DSN=${SENTRY_DSN}
+      - SENTRY_ORG=${SENTRY_ORG}
+      - SENTRY_PROJECT=${SENTRY_PROJECT}
+    restart: unless-stopped
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    networks:
+      - internal
+    healthcheck:
+      test: [ "CMD", "node", "-e", "fetch('http://localhost:3000/api/healthz').then(r=>{if(!r.ok)throw r;process.exit(0)}).catch(()=>process.exit(1))" ]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 30s
+
+  # ─── WebSocket Bridge ───
+  ws-bridge:
+    build:
+      context: ./ws-bridge
+      dockerfile: ../Dockerfile.ws-bridge
+    container_name: ws-bridge
+    deploy:
+      resources:
+        limits:
+          memory: 1G
+          cpus: '1.0'
+    environment:
+      - NODE_ENV=production
+      # ws-bridge reaches Next.js internally via Docker network
+      - NEXT_PUBLIC_APP_URL=http://scepteriq:3000
+      - DEEPGRAM_API_KEY=${WS_DEEPGRAM_API_KEY}
+      - PROXY_INTERNAL_API_KEY=${WS_PROXY_INTERNAL_API_KEY}
+      # Phase 1 Task 2 — bridge reads BRIDGE_TO_APP_KEY (or
+      # WS_BRIDGE_TO_APP_KEY synonym). MUST equal scepteriq's
+      # BRIDGE_TO_APP_KEY for HMAC signatures to verify.
+      - BRIDGE_TO_APP_KEY=${BRIDGE_TO_APP_KEY}
+      - WS_BRIDGE_TO_APP_KEY=${WS_BRIDGE_TO_APP_KEY}
+      - BRIDGE_AUTH_LEGACY_FALLBACK=${BRIDGE_AUTH_LEGACY_FALLBACK:-false}
+      # Phase 1 Task 3 — WS upgrade hardening.
+      - WS_VERIFY_MODE=${WS_VERIFY_MODE:-enforce}
+      - WS_PER_IP_CAP=${WS_PER_IP_CAP:-5}
+      # Phase 2 Task 16 — graceful drain.
+      - DRAIN_GRACE_MS=${DRAIN_GRACE_MS:-300000}
+      # Phase 4 Task 28 — multi-replica capacity cap.
+      - MAX_CONCURRENT_CALLS=${MAX_CONCURRENT_CALLS:-100}
+      - REDIS_URL=${WS_REDIS_URL}
+      - TWILIO_ACCOUNT_SID=${WS_TWILIO_ACCOUNT_SID}
+      - TWILIO_AUTH_TOKEN=${WS_TWILIO_AUTH_TOKEN}
+      - SENTRY_DSN=${WS_SENTRY_DSN}
+      - SENTRY_ENVIRONMENT=${WS_SENTRY_ENVIRONMENT:-production}
+      - SENTRY_TRACES_SAMPLE_RATE=${WS_SENTRY_TRACES_SAMPLE_RATE:-0.1}
+      - POSTHOG_KEY=${WS_POSTHOG_KEY}
+    restart: unless-stopped
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    networks:
+      - internal
+    healthcheck:
+      test: [ "CMD", "node", "-e", "fetch('http://localhost:8080/health').then(r=>{if(!r.ok)throw r;process.exit(0)}).catch(()=>process.exit(1))" ]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 30s
+
+  # ─── Cloudflare Tunnel (no inbound ports needed) ───
+  cloudflared:
+    image: cloudflare/cloudflared@sha256:404528c1cd63c3eb882c257ae524919e4376115e6fe57befca8d603656a91a4c
+    container_name: cloudflared
+    command: tunnel --no-autoupdate run --token ${TUNNEL_TOKEN}
+    restart: unless-stopped
+    deploy:
+      resources:
+        limits:
+          memory: 128M
+          cpus: '0.25'
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    networks:
+      - internal
+    depends_on:
+      scepteriq:
+        condition: service_healthy
+      ws-bridge:
+        condition: service_healthy
+
+networks:
+  internal:
+    driver: bridge
