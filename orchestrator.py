@@ -40,7 +40,8 @@ LIST_APP = "ScepterIQ App"
 LIST_SERVER = "WS-Bridge Server"
 LIST_LANDING = "Landing Page"
 LIST_BACKLOG = "ScepterIQ Backlog"
-ALL_LIST_NAMES = [LIST_APP, LIST_SERVER, LIST_LANDING, LIST_BUGS, LIST_FEATURES, LIST_BACKLOG]
+LIST_OPS = "Ops / Infra"
+ALL_LIST_NAMES = [LIST_APP, LIST_SERVER, LIST_LANDING, LIST_BUGS, LIST_FEATURES, LIST_BACKLOG, LIST_OPS]
 
 # ==================== NETWORK HELPERS ====================
 def safe_request(method, url, **kwargs):
@@ -112,8 +113,8 @@ DOMAIN_MAP = {
     # Infra / DevOps: deploys, CI/CD, server env (OCI box), prod migration EXECUTION,
     # DB backups, Docker/compose/healthcheck, secret rotation. Owns the cross-repo
     # ops work no single product hat owns. Lives in the scepteriq-deploy repo.
-    "ops":      {"agent": "Quinn",  "list": LIST_BACKLOG, "repo": "scepteriq-deploy",
-                 "scope": "deploys, CI/CD, server env, prod migration execution, backups, infra",
+    "ops":      {"agent": "Quinn",  "list": LIST_OPS, "repo": "scepteriq-deploy",
+                 "scope": "deploys, CI/CD, server env, prod migration execution, backups, infra, monitoring/alerting",
                  "desc": "Infra / DevOps engineer."},
 }
 
@@ -137,7 +138,8 @@ ALIAS_MAP = {
     "metadata": "seo", "search": "seo", "sarah": "seo",
     # → ops (infra / devops)
     "quinn": "ops", "infra": "ops", "devops": "ops", "deploy": "ops",
-    "ci": "ops", "cd": "ops", "operations": "ops",
+    "ci": "ops", "cd": "ops", "operations": "ops", "monitoring": "ops",
+    "grafana": "ops", "alerts": "ops", "observability": "ops",
 }
 
 # ==================== CORE FUNCTIONS ====================

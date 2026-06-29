@@ -28,6 +28,7 @@ python3 clickup-setup/orchestrator.py roster
 | `app` | **Leo** | scepterIQ | Next.js app, API routes, React/UI, billing logic | ScepterIQ App |
 | `db` | **Dianne** | scepterIQ | Prisma schema, migrations, data model | ScepterIQ App |
 | `server` | **Vera** | ws-bridge | WebSocket bridge, Twilio/Deepgram, voice, metering | WS-Bridge Server |
+| `ops` | **Quinn** | scepteriq-deploy | Deploys, CI/CD, server env, monitoring/alerting, Grafana | Ops / Infra |
 | `landing` | **Iris** | scepteriq-landing | Landing/marketing site build, components, perf | Landing Page |
 | `copy` | **Marcus** | scepteriq-landing | Copywriting, content, messaging | Landing Page |
 | `seo` | **Sarah** | scepteriq-landing | SEO, metadata, optimization | Landing Page |
