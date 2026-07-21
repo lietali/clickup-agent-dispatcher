@@ -1,0 +1,12 @@
+{
+  "$comment": "PROD-EXEC ESCAPE HATCH — deliberately lifts the irreversible-op deny rail. Use ONLY for a founder-greenlit, single, logged prod action (e.g. `prisma migrate deploy` after a verified backup). Invoke explicitly: `claude --settings dispatcher/settings.prod-exec.json ...`. It is NEVER the default and NEVER wired into the dispatcher (which always uses settings.high-risk.json). Do the op, record the exact command + result + backup ref in ClickUp, then go back to the normal (denied) settings. Keeping this as a separate named file means the guard rail is only lifted by an explicit, auditable choice — not silently.",
+  "permissions": {
+    "deny": [],
+    "allow": [
+      "Bash(ssh oracle-zt:*)",
+      "Bash(*prisma migrate deploy*)",
+      "Bash(*prisma migrate status*)",
+      "Bash(*docker compose*)"
+    ]
+  }
+}

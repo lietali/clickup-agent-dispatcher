@@ -2,6 +2,9 @@
 .env
 *.env
 .env.*
+google-sa.json
+*-sa.json
+*.serviceaccount.json
 # python / cruft
 .venv/
 venv/
