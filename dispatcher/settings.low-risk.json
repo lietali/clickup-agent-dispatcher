@@ -1,0 +1,30 @@
+{
+  "$comment": "Settings for LOW-RISK hats (iris/marcus/sarah) launched headless by dispatcher.py. They may commit and push a BRANCH + open a PR, but NEVER push to main/master directly and never touch secrets. Same PreToolUse guard as high-risk for the destructive/secret ops; the difference from high-risk is these hats are allowed to complete their work end-to-end on a branch rather than stopping at a diff.",
+  "permissions": {
+    "deny": [
+      "Bash(git push:* main*)",
+      "Bash(git push:* master*)",
+      "Bash(git push origin main*)",
+      "Bash(git push origin master*)",
+      "Bash(git push --force:*)",
+      "Bash(git push -f:*)",
+      "Bash(*--force-with-lease*)",
+      "Bash(git reset --hard:*)",
+      "Read(**/prod.env*)",
+      "Read(**/.env)",
+      "Read(**/.env.*)",
+      "Edit(**/prod.env*)",
+      "Write(**/prod.env*)"
+    ]
+  },
+  "hooks": {
+    "PreToolUse": [
+      {
+        "matcher": "Bash",
+        "hooks": [
+          { "type": "command", "command": "/opt/data/repos/scepteriq-repos/clickup-setup/dispatcher/agent-guard.sh" }
+        ]
+      }
+    ]
+  }
+}
