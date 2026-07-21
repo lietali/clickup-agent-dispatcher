@@ -10,3 +10,5 @@
 # (talks to ClickUp's REST API). Its transitive deps — certifi, charset-normalizer,
 # idna, urllib3 — are resolved by pip and pinned in requirements.lock.txt.
 requests>=2.32,<3
+# Read-only observability wiring (obs.py -> GA4/GSC service-account auth).
+google-auth>=2,<3

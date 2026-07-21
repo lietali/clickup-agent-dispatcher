@@ -6,3 +6,10 @@ charset-normalizer==3.4.9
 idna==3.18
 requests==2.34.2
 urllib3==2.7.0
+# google-auth chain (obs.py GA4/GSC service-account auth)
+google-auth==2.56.0
+pyasn1==0.6.4
+pyasn1_modules==0.4.2
+cryptography==49.0.0
+cffi==2.1.0
+pycparser==3.0
