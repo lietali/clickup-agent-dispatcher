@@ -1,0 +1,8 @@
+# Exact pinned versions — generated from the known-good .venv (Python 3.13).
+# Regenerate: .venv/bin/pip freeze > requirements.lock.txt
+# For reproducible installs: .venv/bin/pip install -r requirements.lock.txt
+certifi==2026.6.17
+charset-normalizer==3.4.9
+idna==3.18
+requests==2.34.2
+urllib3==2.7.0

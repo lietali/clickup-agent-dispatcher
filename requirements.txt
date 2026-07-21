@@ -1,0 +1,12 @@
+# clickup-setup orchestrator dependencies
+# Install into a venv that lives UNDER /opt/data so it survives container recreate
+# (only /opt/data is a persistent volume). See "Setup" in HOW_TO_CLICKUP.md.
+#
+#   python3 -m venv .venv
+#   .venv/bin/pip install -r requirements.txt
+#   .venv/bin/python orchestrator.py list <Agent>
+#
+# `requests` is the only third-party dependency the CLI actually uses
+# (talks to ClickUp's REST API). Its transitive deps — certifi, charset-normalizer,
+# idna, urllib3 — are resolved by pip and pinned in requirements.lock.txt.
+requests>=2.32,<3

@@ -10,6 +10,31 @@ Secrets live in `clickup-setup/.env` (gitignored). Never hardcode the token.
 
 ---
 
+## ⚙️ Setup (fresh clone / after container recreate)
+
+The CLI's only third-party dependency is `requests`. The base image ships a
+PEP 668–managed Python, so a bare `pip install requests` is blocked — install into
+a venv instead. **Put the venv under `/opt/data`** so it survives a container
+recreate (only `/opt/data` is a persistent volume; `/usr`, system pip, and global
+npm are wiped on rebuild).
+
+```bash
+cd clickup-setup
+python3 -m venv .venv                              # .venv/ is gitignored
+.venv/bin/pip install -r requirements.txt          # or requirements.lock.txt for exact pins
+.venv/bin/python orchestrator.py list <Agent>      # run the CLI via the venv python
+```
+
+- `requirements.txt` — the declared dep (`requests`), safe range.
+- `requirements.lock.txt` — exact pinned versions (incl. transitive) from the
+  known-good venv, for reproducible installs. Regenerate with
+  `.venv/bin/pip freeze > requirements.lock.txt`.
+
+`.venv/` itself is **not** committed (survives recreate but not an image rebuild),
+so a fresh clone/rebuild recreates it from these files in one command.
+
+---
+
 ## 🎩 ONE HAT PER SESSION (the rule that keeps it sane)
 
 Each session adopts exactly ONE hat and works only that hat's scope. If a request
