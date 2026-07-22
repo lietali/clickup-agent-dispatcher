@@ -121,6 +121,14 @@ DOMAIN_MAP = {
     "ops":      {"agent": "Quinn",  "list": LIST_OPS, "repo": "scepteriq-deploy",
                  "scope": "deploys, CI/CD, server env, prod migration execution, backups, infra, monitoring/alerting",
                  "desc": "Infra / DevOps engineer."},
+
+    # Growth / GTM: owns the launch funnel end to end — ICP + positioning + offer,
+    # acquisition experiments (paid/organic), landing-page CRO, activation to first
+    # live agent. Briefs Iris/Marcus/Sarah; coordinates with Leo on app-side funnel.
+    # Surfaces on the Landing list (works in the scepteriq-landing repo).
+    "growth":   {"agent": "Mark",   "list": LIST_LANDING, "repo": "scepteriq-landing",
+                 "scope": "GTM funnel, ICP/positioning/offer, acquisition experiments, landing CRO, activation",
+                 "desc": "Growth / GTM lead."},
 }
 
 ALIAS_MAP = {
@@ -145,6 +153,10 @@ ALIAS_MAP = {
     "quinn": "ops", "infra": "ops", "devops": "ops", "deploy": "ops",
     "ci": "ops", "cd": "ops", "operations": "ops", "monitoring": "ops",
     "grafana": "ops", "alerts": "ops", "observability": "ops",
+    # → growth (GTM / funnel)
+    "mark": "growth", "gtm": "growth", "funnel": "growth", "acquisition": "growth",
+    "cro": "growth", "conversion": "growth", "activation": "growth", "icp": "growth",
+    "positioning": "growth", "offer": "growth", "paid": "growth", "ads": "growth",
 }
 
 # ==================== CORE FUNCTIONS ====================

@@ -109,7 +109,7 @@ ELIGIBLE_TAG = "agent-ready"
 
 # hat launcher name -> tier. atlas (orchestrator) is intentionally NOT dispatchable
 # (it plans/delegates, never implements).
-LOW_RISK = {"iris", "marcus", "sarah"}
+LOW_RISK = {"iris", "marcus", "sarah", "mark"}
 HIGH_RISK = {"leo", "dianne", "vera", "quinn"}
 DISPATCHABLE = LOW_RISK | HIGH_RISK
 
@@ -118,15 +118,17 @@ DISPATCHABLE = LOW_RISK | HIGH_RISK
 TAG_TO_HAT = {
     # agent names
     "leo": "leo", "dianne": "dianne", "vera": "vera", "quinn": "quinn",
-    "iris": "iris", "marcus": "marcus", "sarah": "sarah",
+    "iris": "iris", "marcus": "marcus", "sarah": "sarah", "mark": "mark",
     # domain keys / common aliases (mirror orchestrator.DOMAIN_MAP + ALIAS_MAP)
     "app": "leo", "db": "dianne", "server": "vera", "ops": "quinn",
-    "landing": "iris", "copy": "marcus", "seo": "sarah",
+    "landing": "iris", "copy": "marcus", "seo": "sarah", "growth": "mark",
     "frontend": "leo", "backend": "leo", "billing": "leo", "api": "leo",
     "database": "dianne", "schema": "dianne", "migration": "dianne",
     "voice": "vera", "bridge": "vera", "twilio": "vera",
     "infra": "quinn", "devops": "quinn", "deploy": "quinn",
     "monitoring": "quinn", "grafana": "quinn",
+    "gtm": "mark", "funnel": "mark", "cro": "mark", "acquisition": "mark",
+    "activation": "mark", "icp": "mark", "positioning": "mark",
 }
 
 
