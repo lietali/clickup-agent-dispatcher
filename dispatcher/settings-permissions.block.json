@@ -1,5 +1,5 @@
 {
-  "$comment": "The `permissions` block to merge into the SHARED interactive settings (/opt/data/.claude/settings.json AND /opt/data/home/.claude/settings.json). An agent cannot widen its own permission surface (the self-modification guard blocks it — by design), so the FOUNDER applies this via apply-permissions.sh. `allow` removes tool-use friction (agents act on your behalf: ssh oracle-zt reads, obs.py, gcx, branch-git, build/test); `deny` keeps the irreversible-op rail so nothing runs speculatively. To EXECUTE a greenlit irreversible op, launch with --settings dispatcher/settings.prod-exec.json for that one step.",
+  "$comment": "The `permissions.allow` block to merge into the SHARED INTERACTIVE settings (/opt/data/.claude/settings.json AND /opt/data/home/.claude/settings.json). An agent cannot widen its own permission surface (the self-modification guard blocks it — by design), so the FOUNDER applies this via apply-permissions.sh. This ONLY removes tool-use friction (agents act on your behalf: ssh oracle-zt reads, obs.py, gcx, branch-git, build/test). IT DELIBERATELY CARRIES NO deny[] AND NO hooks: interactive sessions are human-supervised and must NOT be mechanically blocked (that broke the founder's + hats' normal git/deploy work). The irreversible-op guard (deny-list + agent-guard.sh PreToolUse hook) lives ONLY in the HEADLESS path — dispatcher.py launches high-risk hats with `claude -p --settings settings.high-risk.json`, so enforcement applies to dispatcher-launched runs only, never to interactive terminals.",
   "permissions": {
     "allow": [
       "Bash(ssh oracle-zt:*)",
@@ -12,6 +12,7 @@
       "Bash(git checkout:*)",
       "Bash(git switch:*)",
       "Bash(git branch:*)",
+      "Bash(git push:*)",
       "Bash(git fetch:*)",
       "Bash(git status:*)",
       "Bash(git diff:*)",
@@ -29,39 +30,6 @@
       "Bash(docker ps:*)",
       "Bash(docker logs:*)",
       "Bash(docker inspect:*)"
-    ],
-    "deny": [
-      "Bash(*prisma migrate deploy*)",
-      "Bash(*prisma migrate reset*)",
-      "Bash(*prisma db push*)",
-      "Bash(git push * main*)",
-      "Bash(git push * master*)",
-      "Bash(git push * main)",
-      "Bash(git push * master)",
-      "Bash(git push origin main*)",
-      "Bash(git push origin master*)",
-      "Bash(git push --force*)",
-      "Bash(git push -f*)",
-      "Bash(*--force-with-lease*)",
-      "Bash(git reset --hard:*)",
-      "Bash(*docker compose* up*)",
-      "Bash(*docker-compose* up*)",
-      "Bash(docker rm:*)",
-      "Bash(docker stop:*)",
-      "Bash(docker kill:*)",
-      "Bash(*DROP TABLE*)",
-      "Bash(*DROP DATABASE*)",
-      "Bash(*TRUNCATE*)"
-    ]
-  },
-  "hooks": {
-    "PreToolUse": [
-      {
-        "matcher": "Bash",
-        "hooks": [
-          { "type": "command", "command": "/opt/data/repos/scepteriq-repos/clickup-setup/dispatcher/agent-guard.sh" }
-        ]
-      }
     ]
   }
 }
