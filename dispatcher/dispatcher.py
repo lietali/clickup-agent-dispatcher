@@ -199,6 +199,8 @@ MAX_REVIEW_ROUNDS = 2
 # durably in the task's own comment thread (no custom-field schema needed).
 ROUND_MARKER = "DISPATCHER-V2-ROUND"          # e.g. "[DISPATCHER-V2-ROUND:2]"
 PARK_MARKER = "DISPATCHER-V2-PARKED"          # written when the 2-round cap is hit
+FOUNDER_TAG = "founder"                       # ClickUp tag added on park so the founder
+                                              # can filter parked-needs-intervention tasks
 
 
 def _marker_re(marker):
@@ -453,7 +455,8 @@ def launch_reviewer(task, timeout_s, live):
                         f"no more auto-relaunch. @founder please intervene. "
                         f"[{ROUND_MARKER}:{round_n}] [{PARK_MARKER}]\n\n{tail}")
             set_status(task["id"], TOFIX_STATUS)
-            log_line(f"  ⛔ Atlas FAIL round {round_n} — PARKED (cap) task {task['id']}")
+            add_tag(task["id"], FOUNDER_TAG)   # flag for founder to filter/detect parked tasks
+            log_line(f"  ⛔ Atlas FAIL round {round_n} — PARKED (cap) task {task['id']} (+founder tag)")
             return "parked"
         add_comment(task["id"],
                     f"🔎 Atlas auto-review round {round_n}: FAIL — {detail or 'see notes'}. "
