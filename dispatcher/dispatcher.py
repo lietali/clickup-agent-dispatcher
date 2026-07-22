@@ -413,7 +413,10 @@ def parse_verdict(text):
 def launch_reviewer(task, timeout_s, live):
     """Launch Atlas read-only to review; dispatcher applies the resulting transition."""
     round_n = get_review_round(task["id"]) + 1
-    d = hat_dir("quinn") or DATA_ROOT   # reviewer reads; cwd is a repo checkout
+    # Atlas must review in the OWNING hat's repo (that's where the diff lives), not a
+    # fixed repo — otherwise it's sandboxed to the wrong checkout and can't see the work.
+    _ok, owner_hat = dispatchable_hat(task)
+    d = (hat_dir(owner_hat) if _ok else None) or DATA_ROOT
     prompt = build_review_prompt(task, round_n)
     cmd = [
         "claude", "-p", prompt,
