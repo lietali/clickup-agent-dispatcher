@@ -38,6 +38,35 @@ A task is dispatched **only** if:
 `atlas` (orchestrator) is intentionally **not** dispatchable — it plans and delegates,
 it doesn't implement.
 
+### Repo scope — `repo:<name>` tag (override the hat's default repo)
+
+Each hat has one default repo (`dirs.map`), but a task sometimes needs a *different*
+repo the hat also owns — e.g. Quinn's orchestrator tasks live in `clickup-setup`, not
+its default `scepteriq-deploy`. Add a **`repo:<name>`** tag to point the run (and its
+Atlas review, and its per-repo lock) at that repo:
+
+```bash
+$VENV dispatcher/agent_ready.py ready 869xxxx          # opt in
+# then add a ClickUp tag  repo:clickup-setup  to that task
+```
+
+`<name>` must be a direct child of `/opt/data/repos/scepteriq-repos/` (path traversal
+is rejected and falls back to the hat's default). No tag = the hat's default repo.
+
+### Worker self-report — the `RESULT:` line (exit code is not trusted)
+
+A hat can exit 0 while blocked or doing nothing, so the dispatcher keys the status
+transition on a machine-readable line the hat prints **last**, not on the exit code:
+
+| `RESULT:` line | Dispatcher does |
+|----------------|-----------------|
+| `RESULT: DONE` | → `review` (Atlas lane picks it up) |
+| `RESULT: NOOP <why>` | → `final review` (already shipped / nothing to do) |
+| `RESULT: BLOCKED <why>` | → `to fix` **+ `founder` tag** (needs you; never reviewed) |
+
+Fail-safe: a **non-zero exit** or a **missing** `RESULT:` line is treated as `BLOCKED`
+— a crashed or silent run is never falsely advanced to review.
+
 ### Mark a task ready / not ready
 
 ```bash

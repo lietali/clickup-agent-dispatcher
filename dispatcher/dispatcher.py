@@ -290,6 +290,26 @@ def hat_dir(hat):
     return None
 
 
+REPOS_ROOT = os.path.join(DATA_ROOT, "repos", "scepteriq-repos")
+
+
+def resolve_repo_dir(task, hat):
+    """Directory the task should run in. A `repo:<name>` tag overrides the hat's
+    default repo (from dirs.map) so a hat can work a task in another repo it owns —
+    e.g. Quinn's orchestrator tasks live in clickup-setup, not scepteriq-deploy.
+    Falls back to the hat's mapped dir, then DATA_ROOT. Path traversal is blocked."""
+    for tag in tag_names(task):
+        if tag.startswith("repo:"):
+            name = tag.split(":", 1)[1].strip()
+            cand = os.path.normpath(os.path.join(REPOS_ROOT, name))
+            # must resolve to a direct child of REPOS_ROOT that exists
+            if os.path.dirname(cand) == REPOS_ROOT and os.path.isdir(cand):
+                return cand
+            log_line(f"  ⚠️ task {task.get('id','?')} has repo:{name} but it's not a valid repo — using hat default")
+            break
+    return hat_dir(hat) or DATA_ROOT
+
+
 def settings_for(hat):
     """Path to the per-tier settings json (deny-list + guard hook)."""
     tier = "high-risk" if hat in HIGH_RISK else "low-risk"
@@ -320,17 +340,25 @@ def build_prompt(task, hat):
         f"ClickUp task: {task['id']}\n"
         f"Title: {task.get('name','')}\n\n"
         f"Description / Acceptance Criteria:\n{task.get('description','(none)')}\n\n"
+        f"You are working in: {resolve_repo_dir(task, hat)}\n\n"
         "Work only within your hat's scope. Stage only your own files (never `git add .`). "
         "Never commit secrets. When done, summarize what you changed and the branch/PR.\n\n"
         "DO NOT change the ClickUp status yourself and DO NOT run `orchestrator.py "
-        "complete` — the dispatcher advances the task to 'review' automatically when you "
-        "exit 0, and Atlas review + the founder own the move to 'final review'/'complete'. "
-        "If the work is already shipped or a no-op, just say so in your summary and exit 0."
+        "complete` — the dispatcher moves the task, and Atlas review + the founder own "
+        "'final review'/'complete'.\n\n"
+        "FINISH WITH EXACTLY ONE machine-readable status line as the LAST line of your "
+        "reply (the dispatcher keys the task transition on it — exit code alone is not "
+        "trusted):\n"
+        "  RESULT: DONE      — you produced the reviewable artifact (branch + PR / diff)\n"
+        "  RESULT: NOOP <why>— the work was already shipped or there was nothing to do\n"
+        "  RESULT: BLOCKED <why> — you could NOT do the work (wrong repo, missing access, "
+        "unmet dependency). Do not fake progress; report BLOCKED and the dispatcher will "
+        "flag the founder."
     )
 
 
 def launch_hat(task, hat, timeout_s, live):
-    d = hat_dir(hat)
+    d = resolve_repo_dir(task, hat)   # repo:<tag> override, else hat's default repo
     prompt_file = os.path.join(HATS_DIR, f"{hat}.md")
     settings = settings_for(hat)
     disallowed = disallowed_tools_for(hat)
@@ -358,17 +386,33 @@ def launch_hat(task, hat, timeout_s, live):
     try:
         proc = subprocess.run(cmd, cwd=d, capture_output=True, text=True,
                               timeout=timeout_s, stdin=subprocess.DEVNULL)
-        out = (proc.stdout or "")[-4000:]
+        full = proc.stdout or ""
+        out = full[-4000:]
         report = f"🤖 Dispatched {hat} ({tier}) run — exit {proc.returncode}.\n\n{out}"
         add_comment(task["id"], report)
-        # On success, advance to 'review' for ALL hats (not just high-risk) so the v2
-        # Atlas review lane picks it up. A non-zero exit is left 'in progress' (the
-        # report comment surfaces it) so a crashed run isn't falsely reviewed.
-        if proc.returncode == 0:
+        # exit-0 alone does NOT mean success. Key the transition on the hat's RESULT:
+        # self-report (fail-safe: a non-zero exit OR a missing/BLOCKED line does NOT
+        # advance to review — so a crashed or blocked run is never falsely reviewed).
+        result, detail = parse_result(full)
+        if proc.returncode != 0:
+            result = "BLOCKED"
+            detail = detail or f"non-zero exit {proc.returncode}"
+        if result == "DONE":
             set_status(task["id"], REVIEW_STATUS)
-        log_line(f"  ✓ {hat} task {task['id']} done (exit {proc.returncode}) → "
-                 f"{'review' if proc.returncode == 0 else 'left in progress'}")
-        return f"exit {proc.returncode}"
+            dest = "review"
+        elif result == "NOOP":
+            set_status(task["id"], FINAL_REVIEW_STATUS)   # already shipped / nothing to do
+            dest = "final review (noop)"
+        else:  # BLOCKED or missing RESULT line
+            set_status(task["id"], TOFIX_STATUS)
+            add_tag(task["id"], FOUNDER_TAG)
+            add_comment(task["id"],
+                        f"⛔ {hat} did not complete the work (RESULT: {result or 'MISSING'}"
+                        f"{' — ' + detail if detail else ''}). Moved to '{TOFIX_STATUS}' + "
+                        f"tagged @founder; NOT sent to review. [{PARK_MARKER}]")
+            dest = "to fix + founder (blocked)"
+        log_line(f"  ✓ {hat} task {task['id']} done (exit {proc.returncode}, RESULT={result}) → {dest}")
+        return f"exit {proc.returncode} / {result}"
     except subprocess.TimeoutExpired:
         add_comment(task["id"], f"🤖 Dispatched {hat} run TIMED OUT after {timeout_s}s. Left in progress for review.")
         log_line(f"  ⏱ {hat} task {task['id']} TIMEOUT")
@@ -412,13 +456,29 @@ def parse_verdict(text):
     return verdict, detail
 
 
+def parse_result(text):
+    """Worker self-report. Return ('DONE'|'BLOCKED'|'NOOP'|None, detail) from the LAST
+    RESULT: line. Exit-0 alone does NOT mean success — a hat can exit 0 while blocked or
+    doing nothing, so the dispatcher keys the status transition on this line, not the
+    exit code. Missing line is treated as BLOCKED (fail-safe: don't falsely advance)."""
+    result, detail = None, ""
+    for line in (text or "").splitlines():
+        s = line.strip()
+        m = re.match(r"RESULT:\s*(DONE|BLOCKED|NOOP)\b[ \t—:-]*(.*)", s, re.I)
+        if m:
+            result = m.group(1).upper()
+            detail = m.group(2).strip()
+    return result, detail
+
+
 def launch_reviewer(task, timeout_s, live):
     """Launch Atlas read-only to review; dispatcher applies the resulting transition."""
     round_n = get_review_round(task["id"]) + 1
-    # Atlas must review in the OWNING hat's repo (that's where the diff lives), not a
-    # fixed repo — otherwise it's sandboxed to the wrong checkout and can't see the work.
+    # Atlas must review in the SAME repo the worker ran in (that's where the diff lives)
+    # — the owning hat's default, or a repo:<tag> override — not a fixed repo, else it's
+    # sandboxed to the wrong checkout and can't see the work.
     _ok, owner_hat = dispatchable_hat(task)
-    d = (hat_dir(owner_hat) if _ok else None) or DATA_ROOT
+    d = resolve_repo_dir(task, owner_hat if _ok else "quinn")
     prompt = build_review_prompt(task, round_n)
     cmd = [
         "claude", "-p", prompt,
@@ -475,9 +535,11 @@ def launch_reviewer(task, timeout_s, live):
 # Per-repo write lock (flock)
 # ---------------------------------------------------------------------------
 class RepoLock:
-    def __init__(self, hat):
+    def __init__(self, repo_dir):
         os.makedirs(LOCK_DIR, exist_ok=True)
-        key = os.path.basename((hat_dir(hat) or hat).rstrip("/"))  # same dir => same lock
+        # Key on the RESOLVED repo dir (not the hat) so a task overriding its repo via
+        # a repo:<name> tag serializes against whoever else writes that same repo.
+        key = os.path.basename((repo_dir or DATA_ROOT).rstrip("/"))
         self.path = os.path.join(LOCK_DIR, f"{key}.lock")
         self.fh = None
 
@@ -522,7 +584,7 @@ def dispatch_once(concurrency, timeout_s, live):
 
     def worker(task, hat):
         with sem:
-            lock = RepoLock(hat)
+            lock = RepoLock(resolve_repo_dir(task, hat))
             if not lock.acquire():
                 log_line(f"  ⏸ {hat} task {task['id']} SKIPPED — repo lock held (another writer active)")
                 return
@@ -581,9 +643,10 @@ def review_lane_once(concurrency, timeout_s, live):
     def review_worker(task):
         with sem:
             # Reviewer is read-only but still must not run while a writer mutates the
-            # same repo — take the per-repo lock (keyed by the owning hat's repo).
-            _, hat = dispatchable_hat(task)
-            lock = RepoLock(hat if hat else "quinn")
+            # same repo — take the per-repo lock keyed by the RESOLVED repo (repo:<tag>
+            # override, else the owning hat's default).
+            ok, hat = dispatchable_hat(task)
+            lock = RepoLock(resolve_repo_dir(task, hat if ok else "quinn"))
             if not lock.acquire():
                 log_line(f"  ⏸ review task {task['id']} SKIPPED — repo lock held (writer active)")
                 return
@@ -594,7 +657,7 @@ def review_lane_once(concurrency, timeout_s, live):
 
     def fix_worker(task, hat):
         with sem:
-            lock = RepoLock(hat)
+            lock = RepoLock(resolve_repo_dir(task, hat))
             if not lock.acquire():
                 log_line(f"  ⏸ to-fix {hat} task {task['id']} SKIPPED — repo lock held")
                 return
