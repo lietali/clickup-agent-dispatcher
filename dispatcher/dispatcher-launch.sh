@@ -33,6 +33,6 @@ if tmux has-session -t "$SESSION" 2>/dev/null; then
 fi
 
 tmux new-session -d -s "$SESSION" \
-  "$VENV $DISP --live --interval $INTERVAL --concurrency $CONCURRENCY --timeout $TIMEOUT 2>&1 | tee -a $LOG"
-echo "dispatcher-launch: started '$SESSION' (--live interval=$INTERVAL concurrency=$CONCURRENCY timeout=$TIMEOUT)"
+  "$VENV $DISP --live --review-lane --interval $INTERVAL --concurrency $CONCURRENCY --timeout $TIMEOUT 2>&1 | tee -a $LOG"
+echo "dispatcher-launch: started '$SESSION' (--live --review-lane interval=$INTERVAL concurrency=$CONCURRENCY timeout=$TIMEOUT)"
 exit 0
