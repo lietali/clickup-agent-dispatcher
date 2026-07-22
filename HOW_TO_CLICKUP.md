@@ -105,6 +105,52 @@ python3 clickup-setup/orchestrator.py delegate "app" "Add pagination to /users" 
 
 ---
 
+## 🔔 Mentioning / emailing the founder (`mention`)
+
+`reply` posts **plain** comment text — an `@Ali` written there is just characters,
+so ClickUp notifies nobody and sends **no email**. To actually ping the founder
+(in-app **and email**), use `mention`, which posts a *structured* comment with a
+real `type:tag` block referencing the user's numeric id — the only form that fires
+ClickUp's notification pipeline.
+
+```bash
+# Mention the founder (id from CLICKUP_FOUNDER_USER_ID) with a message:
+python3 clickup-setup/orchestrator.py mention "8692xyz" "Parked — please take a look."
+
+# Mention any specific user by numeric id:
+python3 clickup-setup/orchestrator.py mention "8692xyz" 123456789 "FYI, blocked on creds."
+```
+
+**Config — `CLICKUP_FOUNDER_USER_ID`:** the founder's ClickUp user id is read from
+this env var (set it in the gitignored `clickup-setup/.env`), **not** hardcoded:
+
+```
+CLICKUP_FOUNDER_USER_ID=123456789   # Ali (founder@example.com), confirmed via /api/v2/user
+```
+
+If unset, the code falls back to the confirmed default (`123456789`) so nothing
+breaks, but pinning it in `.env` is preferred.
+
+### ⚠️ REQUIRED one-time founder step (no code can do this for you)
+
+ClickUp only **emails** a mention if the mentioned user has email-on-mention
+**enabled**. Ali must verify once:
+
+> **ClickUp → Settings → Notifications → email notifications for mentions = ON**
+
+If that toggle is off, **no code change delivers an email** — the mention will still
+show in-app, but the inbox stays empty. An API `200` means ClickUp *accepted* the
+mention; it does **not** prove an email was delivered. The only real proof is Ali
+receiving the email.
+
+**For automation:** `dispatcher.py`'s founder-escalation paths (a hat comes back
+BLOCKED, or a task hits the auto-review round cap and is parked) now fire a real
+`add_mention()` so the founder is actually emailed — not just tagged in inert text.
+Any new escalation path (e.g. the inbound watcher, ClickUp task `869e7y59z`) should
+import the shared helper: `from clickup_mention import post_mention, build_mention_payload, founder_user_id`.
+
+---
+
 ## Cross-session memory
 - **ClickUp** = what to do / in progress / done (source of truth for work).
 - **`~/Documents/AGENT_LOG.md`** = cross-repo history, open issues, decisions.

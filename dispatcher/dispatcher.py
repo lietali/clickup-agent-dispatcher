@@ -58,6 +58,12 @@ import requests
 HERE = os.path.dirname(os.path.abspath(__file__))
 CLICKUP_SETUP = os.path.dirname(HERE)
 
+# Shared @-mention helper lives one dir up (clickup-setup/clickup_mention.py). A real
+# structured mention is the ONLY comment form that fires ClickUp's email/in-app notify;
+# a plain "@founder" in comment_text pings nobody. Used by the founder-escalation paths.
+sys.path.insert(0, CLICKUP_SETUP)
+from clickup_mention import build_mention_payload, founder_user_id
+
 # ---------------------------------------------------------------------------
 # Config / secrets — reuse orchestrator's gitignored .env (same token file).
 # ---------------------------------------------------------------------------
@@ -166,6 +172,20 @@ def set_status(task_id, status):
 def add_comment(task_id, text):
     return _req("POST", f"{API_BASE}/task/{task_id}/comment", headers=HEADERS,
                 json={"comment_text": text, "notify_all": False})
+
+
+def add_mention(task_id, text, user_id=None):
+    """Post a comment that REALLY @-mentions a user (default: the founder) so ClickUp
+    fires its notification pipeline (in-app + EMAIL). Use this — NOT add_comment — on
+    any path that must actually reach the founder (blocked/parked escalation). A plain
+    add_comment with "@founder" in the text notifies nobody.
+
+    Founder id comes from CLICKUP_FOUNDER_USER_ID (env) via founder_user_id(). Returns
+    the response object; a 200 means ClickUp accepted the mention, NOT that an email
+    was delivered (the founder must have email-on-mention enabled in their settings)."""
+    payload = build_mention_payload(text, user_id=user_id)
+    return _req("POST", f"{API_BASE}/task/{task_id}/comment", headers=HEADERS,
+                json=payload)
 
 
 def add_tag(task_id, tag):
@@ -413,10 +433,19 @@ def launch_hat(task, hat, timeout_s, live):
         else:  # BLOCKED or missing RESULT line
             set_status(task["id"], TOFIX_STATUS)
             add_tag(task["id"], FOUNDER_TAG)
+            # Marker comment (plain) — keeps PARK_MARKER parseable in comment_text by
+            # is_parked()/get_review_round(); a structured mention payload is a `comment`
+            # array whose text round-trip we don't want the park detection to depend on.
             add_comment(task["id"],
                         f"⛔ {hat} did not complete the work (RESULT: {result or 'MISSING'}"
                         f"{' — ' + detail if detail else ''}). Moved to '{TOFIX_STATUS}' + "
                         f"tagged @founder; NOT sent to review. [{PARK_MARKER}]")
+            # Real @-mention so the founder is actually EMAILED (the plain marker comment
+            # above notifies nobody — that was the inert-escalation defect this fixes).
+            add_mention(task["id"],
+                        f"needs your attention: {hat} could not complete task "
+                        f"'{task.get('name','')[:60]}' (RESULT: {result or 'MISSING'}"
+                        f"{' — ' + detail if detail else ''}). Parked in '{TOFIX_STATUS}'.")
             dest = "to fix + founder (blocked)"
         log_line(f"  ✓ {hat} task {task['id']} done (exit {proc.returncode}, RESULT={result}) → {dest}")
         return f"exit {proc.returncode} / {result}"
@@ -516,6 +545,7 @@ def launch_reviewer(task, timeout_s, live):
             return "pass"
         # FAIL (or unparseable verdict → treat as FAIL, safer than passing)
         if round_n >= MAX_REVIEW_ROUNDS:
+            # Marker comment (plain) — carries ROUND/PARK markers parsed from comment_text.
             add_comment(task["id"],
                         f"🔎 Atlas auto-review round {round_n}: FAIL — {detail or 'see notes'}. "
                         f"⛔ Reached the {MAX_REVIEW_ROUNDS}-round cap — PARKING in '{TOFIX_STATUS}', "
@@ -523,6 +553,11 @@ def launch_reviewer(task, timeout_s, live):
                         f"[{ROUND_MARKER}:{round_n}] [{PARK_MARKER}]\n\n{tail}")
             set_status(task["id"], TOFIX_STATUS)
             add_tag(task["id"], FOUNDER_TAG)   # flag for founder to filter/detect parked tasks
+            # Real @-mention so the founder is actually EMAILED about the parked task.
+            add_mention(task["id"],
+                        f"needs your attention: task '{task.get('name','')[:60]}' hit the "
+                        f"{MAX_REVIEW_ROUNDS}-round auto-review cap and is PARKED in "
+                        f"'{TOFIX_STATUS}' — {detail or 'see review notes'}. Please intervene.")
             log_line(f"  ⛔ Atlas FAIL round {round_n} — PARKED (cap) task {task['id']} (+founder tag)")
             return "parked"
         add_comment(task["id"],
@@ -683,6 +718,28 @@ def review_lane_once(concurrency, timeout_s, live):
         th.join()
 
 
+def recover_stranded(live):
+    """On startup, reset any 'in progress' + agent-ready task back to 'to do'.
+
+    launch_hat flips a task to 'in progress' BEFORE running it. If a restart kills the
+    subprocess mid-run, the task is left 'in progress' and the eligibility gate (which
+    requires 'to do') never re-picks it — stranded forever (defect #6). Because the
+    launcher reaps any lingering dispatcher child before we start, at THIS point no live
+    run exists, so anything 'in progress' + agent-ready is definitionally orphaned and
+    safe to requeue."""
+    stranded = [t for t in fetch_tasks_by_status("in progress")
+                if ELIGIBLE_TAG in tag_names(t)]
+    if not stranded:
+        return
+    log_line(f"startup recovery: {len(stranded)} stranded 'in progress' task(s) → 'to do'")
+    for t in stranded:
+        log_line(f"  ↩ requeue {t['id']} :: {t.get('name','')[:55]}")
+        if live:
+            add_comment(t["id"], "🤖 Startup recovery: task was left 'in progress' by a "
+                                 "killed/restarted run with no live process; requeued to 'to do'.")
+            set_status(t["id"], "to do")
+
+
 def main():
     ap = argparse.ArgumentParser(description="Supervised autonomous hat dispatcher (dry-run by default).")
     ap.add_argument("--live", action="store_true",
@@ -706,6 +763,10 @@ def main():
     log_line(f"=== dispatcher start ({mode}) lanes={lanes} interval={args.interval}s concurrency={args.concurrency} timeout={args.timeout}s ===")
     if not args.live:
         log_line("DRY-RUN: no hats will be launched. Pass --live (founder-initiated) to actually dispatch.")
+
+    # Startup recovery: requeue tasks stranded 'in progress' by a prior killed run
+    # (safe now — the launcher reaped any lingering dispatcher child before we started).
+    recover_stranded(args.live)
 
     def cycle():
         dispatch_once(args.concurrency, args.timeout, args.live)

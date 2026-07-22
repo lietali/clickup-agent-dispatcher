@@ -6,6 +6,11 @@ import datetime
 import time
 import os
 
+# Shared @-mention helper (real structured mention that fires ClickUp's email/in-app
+# notification — a plain "@name" in comment_text notifies nobody). See clickup_mention.py.
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from clickup_mention import post_mention, founder_user_id
+
 # ==================== CONFIGURATION ====================
 # Secrets are loaded from a gitignored `.env` (same file the ClickUp MCP reads),
 # NOT hardcoded. Zero-dependency loader so no extra pip install is needed.
@@ -307,6 +312,46 @@ def action_reply(args):
     else:
         print("❌ Error posting comment.")
 
+# --- ACTION: MENTION (post a REAL @-mention comment that emails the founder) ---
+def action_mention(args):
+    """Post a comment that REALLY mentions a user (default: the founder), so ClickUp
+    fires its notification pipeline (in-app + EMAIL). Unlike `reply`, this does NOT
+    post plain comment_text — an "@name" in plain text notifies nobody. Founder id
+    comes from CLICKUP_FOUNDER_USER_ID (env), never a hardcoded literal.
+
+    Usage:
+      orchestrator.py mention <task_id> "<text>"            # mentions the founder
+      orchestrator.py mention <task_id> <user_id> "<text>"  # mentions any user id
+    """
+    # `rest` is nargs="+": one arg = the text (mention founder); two args = <user_id> <text>.
+    rest = args.rest
+    user_id = None
+    if len(rest) == 1:
+        text = rest[0]
+    elif len(rest) == 2:
+        try:
+            user_id = int(rest[0])
+        except ValueError:
+            print("❌ With two arguments after the task id, the first must be a numeric user id.")
+            return
+        text = rest[1]
+    else:
+        print('❌ Usage: mention <task_id> "<text>"  |  mention <task_id> <user_id> "<text>"')
+        return
+
+    uid = user_id if user_id is not None else founder_user_id()
+    resp = post_mention(API_BASE, HEADERS, args.task_id, text,
+                        user_id=user_id, request_fn=safe_request)
+    if resp and resp.status_code == 200:
+        print(f"✅ Real @-mention posted to Task {args.task_id} (user id {uid}).")
+        print("   NOTE: a 200 means ClickUp accepted the mention — it does NOT prove an")
+        print("   email was delivered. The founder must have email-on-mention ENABLED in")
+        print("   ClickUp → Settings → Notifications, or no email is sent.")
+    else:
+        code = resp.status_code if resp else "no response"
+        print(f"❌ Error posting mention (status: {code}).")
+
+
 # --- ACTION: APPEND (Update Description) ---
 def action_append(args):
     """Appends text to a task's description."""
@@ -523,6 +568,16 @@ if __name__ == "__main__":
     p_rep.add_argument("task_id")
     p_rep.add_argument("text")
     p_rep.set_defaults(func=action_reply)
+
+    # Real @-mention (fires ClickUp email/in-app notify). founder id from env.
+    p_men = subparsers.add_parser(
+        "mention",
+        help='post a REAL @-mention comment (emails the mentioned user). '
+             'mention <task_id> "<text>"  or  mention <task_id> <user_id> "<text>"')
+    p_men.add_argument("task_id")
+    p_men.add_argument("rest", nargs="+",
+                       help='"<text>" (mentions founder) OR <user_id> "<text>"')
+    p_men.set_defaults(func=action_mention)
 
     p_done = subparsers.add_parser("complete")
     p_done.add_argument("task_id")
