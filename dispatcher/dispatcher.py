@@ -58,6 +58,12 @@ import requests
 HERE = os.path.dirname(os.path.abspath(__file__))
 CLICKUP_SETUP = os.path.dirname(HERE)
 
+# Shared @-mention helper lives one dir up (clickup-setup/clickup_mention.py). A real
+# structured mention is the ONLY comment form that fires ClickUp's email/in-app notify;
+# a plain "@founder" in comment_text pings nobody. Used by the founder-escalation paths.
+sys.path.insert(0, CLICKUP_SETUP)
+from clickup_mention import build_mention_payload, founder_user_id
+
 # ---------------------------------------------------------------------------
 # Config / secrets — reuse orchestrator's gitignored .env (same token file).
 # ---------------------------------------------------------------------------
@@ -683,6 +689,28 @@ def review_lane_once(concurrency, timeout_s, live):
         th.join()
 
 
+def recover_stranded(live):
+    """On startup, reset any 'in progress' + agent-ready task back to 'to do'.
+
+    launch_hat flips a task to 'in progress' BEFORE running it. If a restart kills the
+    subprocess mid-run, the task is left 'in progress' and the eligibility gate (which
+    requires 'to do') never re-picks it — stranded forever (defect #6). Because the
+    launcher reaps any lingering dispatcher child before we start, at THIS point no live
+    run exists, so anything 'in progress' + agent-ready is definitionally orphaned and
+    safe to requeue."""
+    stranded = [t for t in fetch_tasks_by_status("in progress")
+                if ELIGIBLE_TAG in tag_names(t)]
+    if not stranded:
+        return
+    log_line(f"startup recovery: {len(stranded)} stranded 'in progress' task(s) → 'to do'")
+    for t in stranded:
+        log_line(f"  ↩ requeue {t['id']} :: {t.get('name','')[:55]}")
+        if live:
+            add_comment(t["id"], "🤖 Startup recovery: task was left 'in progress' by a "
+                                 "killed/restarted run with no live process; requeued to 'to do'.")
+            set_status(t["id"], "to do")
+
+
 def main():
     ap = argparse.ArgumentParser(description="Supervised autonomous hat dispatcher (dry-run by default).")
     ap.add_argument("--live", action="store_true",
@@ -706,6 +734,10 @@ def main():
     log_line(f"=== dispatcher start ({mode}) lanes={lanes} interval={args.interval}s concurrency={args.concurrency} timeout={args.timeout}s ===")
     if not args.live:
         log_line("DRY-RUN: no hats will be launched. Pass --live (founder-initiated) to actually dispatch.")
+
+    # Startup recovery: requeue tasks stranded 'in progress' by a prior killed run
+    # (safe now — the launcher reaped any lingering dispatcher child before we started).
+    recover_stranded(args.live)
 
     def cycle():
         dispatch_once(args.concurrency, args.timeout, args.live)
