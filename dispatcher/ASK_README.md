@@ -31,7 +31,8 @@ The asked session runs under `settings.read-only.json` — strictly read-only:
 
 - ✅ **Allowed** (its own read tools, no prompt): the `obs-ro` wrapper
   (Sentry/PostHog/GA4/GSC via `obs.py`, correct venv interpreter baked in), `gcx`
-  (Grafana read), and read-only shell (`git status/diff/log/show`, `cat/ls/grep/head/tail/rg`).
+  (Grafana read), the `db-ro` wrapper (READ-ONLY Neon SELECTs, see below), and
+  read-only shell (`git status/diff/log/show`, `cat/ls/grep/head/tail/rg`).
 - 🛑 **Blocked** (deny-list + `agent-guard.sh` hook + removed Write/Edit tools): any
   git write (commit/add/push/merge/rebase/reset/checkout/stash), prod deploy,
   container up/rm/stop, `prisma migrate/db push`, destructive/mutating SQL, reading
@@ -46,10 +47,15 @@ The ask channel serves the **SaaS read APIs only** (read-only by token scope). I
   read-only, scoped log-fetch wrapper (service/callSid/time-window) is **not built
   yet** — until it exists, prod-log questions are answered by Quinn from a *full*
   (non-ask) session, or deferred. Creating that wrapper is a separate prepare-only step.
-- **DB reads** (Neon): require a **read-only role / replica** connection string, which
-  does not exist yet. Until it does, DB questions go to Dianne in a full session.
-  Creating a read-only DB role is prepare-only — **founder greenlights** before any
-  credential/role is created. `ask.py` never carries app write creds.
+- **DB reads** (Neon): ✅ **now available** via the `db-ro` wrapper. It connects with a
+  dedicated **SELECT-only Neon role (`hat_readonly`)** AND forces a read-only
+  transaction, so writes are rejected two ways over (proven: SELECT works, INSERT/UPDATE
+  blocked). The connection string lives in the gitignored 0600 `db-readonly.env`
+  (`NEON_RO_URL`); `ask.py` never carries app write creds. Ask a DB question with:
+  `db-ro "SELECT ..."` (one statement). Founder created the role (prepare-only step).
+
+  **Revoke path:** to remove this access entirely, run `DROP ROLE hat_readonly;` in the
+  Neon SQL editor, and delete `db-readonly.env`. Nothing else is affected.
 
 ## Safety mechanics
 
@@ -69,13 +75,14 @@ The ask channel serves the **SaaS read APIs only** (read-only by token scope). I
 | `ask.py` | the CLI: launches the headless read-only hat session, returns inline |
 | `settings.read-only.json` | strict read-only profile (allow reads, deny all writes/ssh/ask-recursion) |
 | `obs-ro` | fixed-path wrapper: runs `obs.py` with the shared-venv interpreter (one allow rule, no ambiguity) |
+| `db-ro` / `db_ro.py` | fixed-path wrapper → read-only Neon SELECTs (SELECT-only role + read-only transaction; reads `NEON_RO_URL` from gitignored `db-readonly.env`) |
 
 ## Reproduce after container recreate
 
 All files are on `/opt/data` and committed to `clickup-setup`. After a rebuild:
-1. Ensure the shared venv exists with deps (`requests`, `google-auth`): `pip install -r requirements.txt`.
-2. `chmod +x dispatcher/ask.py dispatcher/obs-ro`.
-3. Secrets stay in the gitignored 0600 `observability.env` (the asked hat's obs tools read it).
+1. Ensure the shared venv exists with deps (`requests`, `google-auth`, `psycopg[binary]`): `pip install -r requirements.txt`.
+2. `chmod +x dispatcher/ask.py dispatcher/obs-ro dispatcher/db-ro dispatcher/db_ro.py`.
+3. Secrets stay in the gitignored 0600 files: `observability.env` (obs tools) and `db-readonly.env` (`NEON_RO_URL` for `db-ro`).
 4. Verify: `$ASK quinn "how many unresolved Sentry issues in scepteriq-app over 14 days?"` → inline answer.
 
 Verified end-to-end 2026-07-22: `ask quinn` returned live Sentry data

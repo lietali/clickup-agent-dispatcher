@@ -74,6 +74,7 @@ def _acquire_slot():
 
 
 OBS_RO = "/opt/data/repos/scepteriq-repos/clickup-setup/dispatcher/obs-ro"
+DB_RO = "/opt/data/repos/scepteriq-repos/clickup-setup/dispatcher/db-ro"
 
 
 def build_ask_prompt(hat, question):
@@ -86,6 +87,9 @@ def build_ask_prompt(hat, question):
         f"E.g. `{OBS_RO} sentry issues --project scepteriq-app --days 14`. "
         f"Use `{OBS_RO} -h` and `{OBS_RO} <subcommand> -h` for exact flags.\n"
         "  • Grafana: `gcx --config /opt/data/home/.config/gcx/config.yaml <args>`.\n"
+        f"  • Database (READ-ONLY Postgres/Neon): run `{DB_RO} \"<SQL>\"` with ONE SELECT. "
+        f"E.g. `{DB_RO} \"SELECT count(*) FROM \\\"User\\\";\"`. Connects as a SELECT-only "
+        f"role inside a read-only transaction — writes are rejected. SELECT only.\n"
         "You are mechanically blocked from any write/commit/push/deploy/migrate/"
         "secret-read/ssh — do not attempt them, and do not start another 'ask' session. "
         "Be concise and factual: give the answer and the evidence you pulled, nothing more. "

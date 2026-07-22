@@ -1,0 +1,10 @@
+#!/usr/bin/env bash
+# db-ro — fixed-path, correct-interpreter wrapper around db_ro.py for the ask.py
+# read-only channel. Same rationale as obs-ro: baking BOTH variables (which python,
+# which script) into one command means the read-only settings profile needs exactly ONE
+# allow rule (Bash(/opt/.../dispatcher/db-ro:*)) and the asked hat has one command form.
+#
+# db_ro.py connects with the SELECT-only Neon role `hat_readonly` AND forces a read-only
+# transaction, so writes are impossible two ways over. This wrapper adds no new access.
+exec /opt/data/.claude/venv/bin/python \
+  /opt/data/repos/scepteriq-repos/clickup-setup/dispatcher/db_ro.py "$@"

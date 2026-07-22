@@ -12,3 +12,4 @@
 requests>=2.32,<3
 # Read-only observability wiring (obs.py -> GA4/GSC service-account auth).
 google-auth>=2,<3
+psycopg[binary]==3.3.4

@@ -3,6 +3,7 @@
   "permissions": {
     "allow": [
       "Bash(/opt/data/repos/scepteriq-repos/clickup-setup/dispatcher/obs-ro:*)",
+      "Bash(/opt/data/repos/scepteriq-repos/clickup-setup/dispatcher/db-ro:*)",
       "Bash(/opt/data/home/.local/bin/gcx:*)",
       "Bash(gcx:*)",
       "Bash(git status:*)",
@@ -60,7 +61,10 @@
       {
         "matcher": "Bash",
         "hooks": [
-          { "type": "command", "command": "/opt/data/repos/scepteriq-repos/clickup-setup/dispatcher/agent-guard.sh" }
+          {
+            "type": "command",
+            "command": "/opt/data/repos/scepteriq-repos/clickup-setup/dispatcher/agent-guard.sh"
+          }
         ]
       }
     ]
