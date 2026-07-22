@@ -397,12 +397,19 @@ def launch_hat(task, hat, timeout_s, live):
         if proc.returncode != 0:
             result = "BLOCKED"
             detail = detail or f"non-zero exit {proc.returncode}"
-        if result == "DONE":
+        if result in ("DONE", "NOOP"):
+            # Both go to 'review' — a hat's DONE artifact AND its NOOP "already shipped"
+            # claim must be VERIFIED by Atlas, never waved straight to final review. (A
+            # NOOP self-claim is exactly what the review lane exists to check: a hat can
+            # point at an already-rejected commit and call it shipped.) Only an Atlas
+            # PASS advances to final review.
+            if result == "NOOP":
+                add_comment(task["id"],
+                            f"ℹ️ {hat} reports NOOP (already shipped / nothing to do"
+                            f"{' — ' + detail if detail else ''}). Sending to Atlas review "
+                            "to VERIFY the claim before final review.")
             set_status(task["id"], REVIEW_STATUS)
-            dest = "review"
-        elif result == "NOOP":
-            set_status(task["id"], FINAL_REVIEW_STATUS)   # already shipped / nothing to do
-            dest = "final review (noop)"
+            dest = "review" + (" (noop claim — Atlas will verify)" if result == "NOOP" else "")
         else:  # BLOCKED or missing RESULT line
             set_status(task["id"], TOFIX_STATUS)
             add_tag(task["id"], FOUNDER_TAG)

@@ -61,7 +61,7 @@ transition on a machine-readable line the hat prints **last**, not on the exit c
 | `RESULT:` line | Dispatcher does |
 |----------------|-----------------|
 | `RESULT: DONE` | → `review` (Atlas lane picks it up) |
-| `RESULT: NOOP <why>` | → `final review` (already shipped / nothing to do) |
+| `RESULT: NOOP <why>` | → `review` (Atlas **verifies** the "already shipped / nothing to do" claim; never waved straight through) |
 | `RESULT: BLOCKED <why>` | → `to fix` **+ `founder` tag** (needs you; never reviewed) |
 
 Fail-safe: a **non-zero exit** or a **missing** `RESULT:` line is treated as `BLOCKED`
