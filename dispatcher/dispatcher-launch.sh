@@ -32,6 +32,22 @@ if tmux has-session -t "$SESSION" 2>/dev/null; then
   exit 0
 fi
 
+# Reap any lingering dispatcher.py python child before (re)starting. A `tmux
+# kill-session` removes the session but does NOT immediately reap the python process
+# piped to `tee` — if it's mid-cycle it can poll once more and race the fresh process
+# (double-launching e.g. an Atlas review). Kill it and WAIT for it to actually exit so
+# only one dispatcher ever polls. Matches by the exact script path (not a broad pkill).
+DISP_PAT="python.*$DISP --live"
+if pgrep -f "$DISP_PAT" >/dev/null 2>&1; then
+  echo "dispatcher-launch: reaping lingering dispatcher process before restart"
+  pkill -TERM -f "$DISP_PAT" 2>/dev/null || true
+  for _ in $(seq 1 20); do            # up to ~10s for graceful exit
+    pgrep -f "$DISP_PAT" >/dev/null 2>&1 || break
+    sleep 0.5
+  done
+  pkill -KILL -f "$DISP_PAT" 2>/dev/null || true   # force if still alive
+fi
+
 tmux new-session -d -s "$SESSION" \
   "$VENV $DISP --live --review-lane --interval $INTERVAL --concurrency $CONCURRENCY --timeout $TIMEOUT 2>&1 | tee -a $LOG"
 echo "dispatcher-launch: started '$SESSION' (--live --review-lane interval=$INTERVAL concurrency=$CONCURRENCY timeout=$TIMEOUT)"
