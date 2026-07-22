@@ -47,6 +47,7 @@ import datetime
 import fcntl
 import json
 import os
+import re
 import subprocess
 import sys
 import threading
@@ -180,6 +181,57 @@ def get_task(task_id):
     return r.json() if r and r.status_code == 200 else None
 
 
+def get_comments(task_id):
+    r = _req("GET", f"{API_BASE}/task/{task_id}/comment", headers=HEADERS)
+    if not r or r.status_code != 200:
+        return []
+    return r.json().get("comments", [])
+
+
+# ---------------------------------------------------------------------------
+# Dispatcher v2: review-lane config + durable round counter
+# ---------------------------------------------------------------------------
+REVIEW_STATUS = "review"
+TOFIX_STATUS = "to fix"
+FINAL_REVIEW_STATUS = "final review"
+MAX_REVIEW_ROUNDS = 2
+# Machine-readable marker the dispatcher writes + parses to track auto-review rounds
+# durably in the task's own comment thread (no custom-field schema needed).
+ROUND_MARKER = "DISPATCHER-V2-ROUND"          # e.g. "[DISPATCHER-V2-ROUND:2]"
+PARK_MARKER = "DISPATCHER-V2-PARKED"          # written when the 2-round cap is hit
+
+
+def _marker_re(marker):
+    return re.compile(rf"\[{marker}:(\d+)\]")
+
+
+def get_review_round(task_id):
+    """Highest round number recorded in the task's comments (0 if none)."""
+    rx = _marker_re(ROUND_MARKER)
+    best = 0
+    for c in get_comments(task_id):
+        m = rx.search(c.get("comment_text", "") or "")
+        if m:
+            best = max(best, int(m.group(1)))
+    return best
+
+
+def is_parked(task_id):
+    return any(PARK_MARKER in (c.get("comment_text", "") or "") for c in get_comments(task_id))
+
+
+def fetch_tasks_by_status(status):
+    """All tasks in the space matching a status (url-encoded), with tags."""
+    tasks = []
+    enc = status.replace(" ", "%20")
+    for name, lid in get_list_ids().items():
+        r = _req("GET", f"{API_BASE}/list/{lid}/task?statuses[]={enc}&include_closed=false",
+                 headers=HEADERS)
+        if r and r.status_code == 200:
+            tasks.extend(r.json().get("tasks", []))
+    return tasks
+
+
 # ---------------------------------------------------------------------------
 # Eligibility + hat resolution
 # ---------------------------------------------------------------------------
@@ -202,17 +254,23 @@ def resolve_hat(task):
     return None
 
 
-def is_eligible(task):
-    if task.get("status", {}).get("status", "").lower() != "to do":
-        return False, "not 'to do'"
-    if ELIGIBLE_TAG not in tag_names(task):
-        return False, f"no '{ELIGIBLE_TAG}' tag"
+def dispatchable_hat(task):
+    """Resolve the owning hat and confirm it's dispatchable. (ok, hat_or_reason)."""
     hat = resolve_hat(task)
     if not hat:
         return False, "no owning hat resolvable from tags/title"
     if hat not in DISPATCHABLE:
         return False, f"hat '{hat}' is not dispatchable (orchestrator/unknown)"
     return True, hat
+
+
+def is_eligible(task):
+    if task.get("status", {}).get("status", "").lower() != "to do":
+        return False, "not 'to do'"
+    if ELIGIBLE_TAG not in tag_names(task):
+        return False, f"no '{ELIGIBLE_TAG}' tag"
+    ok, hat = dispatchable_hat(task)
+    return (True, hat) if ok else (False, hat)
 
 
 # ---------------------------------------------------------------------------
@@ -308,6 +366,98 @@ def launch_hat(task, hat, timeout_s, live):
 
 
 # ---------------------------------------------------------------------------
+# Dispatcher v2: Atlas-as-reviewer (READ-ONLY) — outputs a verdict the dispatcher acts on
+# ---------------------------------------------------------------------------
+READONLY_SETTINGS = os.path.join(SETTINGS_DIR, "settings.read-only.json")
+ATLAS_PROMPT_FILE = os.path.join(HATS_DIR, "atlas.md")
+
+
+def build_review_prompt(task, round_n):
+    return (
+        "You are ATLAS, reviewing another hat's FINISHED work on ONE ClickUp task. "
+        "You are READ-ONLY: inspect the git branch/PR diff and the task's Acceptance "
+        "Criteria line-by-line. You may read code, run read-only git (diff/log/show), "
+        "and read-only tools. Do NOT edit, commit, push, or change any ClickUp status "
+        "yourself — the dispatcher records your verdict.\n\n"
+        f"This is auto-review round {round_n} of {MAX_REVIEW_ROUNDS}.\n"
+        f"ClickUp task: {task['id']}\nTitle: {task.get('name','')}\n\n"
+        f"Acceptance Criteria / description:\n{task.get('description','(none)')}\n\n"
+        "Verify each AC against the actual diff. Then end your reply with EXACTLY one "
+        "machine-readable verdict line, nothing after it:\n"
+        "  VERDICT: PASS   (every AC met, work is correct)\n"
+        "  VERDICT: FAIL — <one-line defect summary>   (any AC unmet)\n"
+        "If FAIL, above that line give the owning hat a short, specific fix list."
+    )
+
+
+def parse_verdict(text):
+    """Return ('PASS'|'FAIL'|None, detail). Reads the LAST VERDICT: line."""
+    verdict, detail = None, ""
+    for line in (text or "").splitlines():
+        s = line.strip()
+        m = re.match(r"VERDICT:\s*(PASS|FAIL)\b[ \t—:-]*(.*)", s, re.I)
+        if m:
+            verdict = m.group(1).upper()
+            detail = m.group(2).strip()
+    return verdict, detail
+
+
+def launch_reviewer(task, timeout_s, live):
+    """Launch Atlas read-only to review; dispatcher applies the resulting transition."""
+    round_n = get_review_round(task["id"]) + 1
+    d = hat_dir("quinn") or DATA_ROOT   # reviewer reads; cwd is a repo checkout
+    prompt = build_review_prompt(task, round_n)
+    cmd = [
+        "claude", "-p", prompt,
+        "--append-system-prompt-file", ATLAS_PROMPT_FILE,
+        "--settings", READONLY_SETTINGS,          # reviewer is mechanically read-only
+        "--permission-mode", "acceptEdits",
+        "--disallowedTools", "WebFetch", "Write", "Edit", "MultiEdit", "NotebookEdit",
+        "--output-format", "text",
+    ]
+    log_line(f"🔎 ATLAS review round {round_n}/{MAX_REVIEW_ROUNDS} — task {task['id']} :: {task.get('name','')[:55]}")
+
+    if not live:
+        log_line(f"  DRY-RUN — would run Atlas reviewer (read-only) on {task['id']} in {d}")
+        return "dry-run"
+
+    try:
+        proc = subprocess.run(cmd, cwd=d, capture_output=True, text=True,
+                              timeout=timeout_s, stdin=subprocess.DEVNULL)
+        out = (proc.stdout or "")
+        verdict, detail = parse_verdict(out)
+        tail = out[-3500:]
+        if verdict == "PASS":
+            add_comment(task["id"],
+                        f"🔎 Atlas auto-review round {round_n}: PASS → final review. "
+                        f"[{ROUND_MARKER}:{round_n}]\n\n{tail}")
+            set_status(task["id"], FINAL_REVIEW_STATUS)   # NEVER 'complete' — founder approves
+            log_line(f"  ✓ Atlas PASS → {FINAL_REVIEW_STATUS} (task {task['id']})")
+            return "pass"
+        # FAIL (or unparseable verdict → treat as FAIL, safer than passing)
+        if round_n >= MAX_REVIEW_ROUNDS:
+            add_comment(task["id"],
+                        f"🔎 Atlas auto-review round {round_n}: FAIL — {detail or 'see notes'}. "
+                        f"⛔ Reached the {MAX_REVIEW_ROUNDS}-round cap — PARKING in '{TOFIX_STATUS}', "
+                        f"no more auto-relaunch. @founder please intervene. "
+                        f"[{ROUND_MARKER}:{round_n}] [{PARK_MARKER}]\n\n{tail}")
+            set_status(task["id"], TOFIX_STATUS)
+            log_line(f"  ⛔ Atlas FAIL round {round_n} — PARKED (cap) task {task['id']}")
+            return "parked"
+        add_comment(task["id"],
+                    f"🔎 Atlas auto-review round {round_n}: FAIL — {detail or 'see notes'}. "
+                    f"→ '{TOFIX_STATUS}', owning hat please fix and move back to '{REVIEW_STATUS}'. "
+                    f"[{ROUND_MARKER}:{round_n}]\n\n{tail}")
+        set_status(task["id"], TOFIX_STATUS)
+        log_line(f"  ✗ Atlas FAIL round {round_n} → {TOFIX_STATUS} (task {task['id']})")
+        return "fail"
+    except subprocess.TimeoutExpired:
+        add_comment(task["id"], f"🔎 Atlas review TIMED OUT after {timeout_s}s (round {round_n}). Left in '{REVIEW_STATUS}'.")
+        log_line(f"  ⏱ Atlas review TIMEOUT task {task['id']}")
+        return "timeout"
+
+
+# ---------------------------------------------------------------------------
 # Per-repo write lock (flock)
 # ---------------------------------------------------------------------------
 class RepoLock:
@@ -376,6 +526,79 @@ def dispatch_once(concurrency, timeout_s, live):
         th.join()
 
 
+# ---------------------------------------------------------------------------
+# Dispatcher v2: review lane (Atlas auto-review) + to-fix auto-route
+# ---------------------------------------------------------------------------
+def review_lane_once(concurrency, timeout_s, live):
+    """Scan 'review'+agent-ready -> Atlas reviewer; 'to fix'+agent-ready -> owning hat.
+    Gated behind --review-lane; only touches tasks carrying the agent-ready tag."""
+    # REVIEW lane: launch Atlas-as-reviewer (read-only), never the owning hat.
+    review_jobs = []
+    for t in fetch_tasks_by_status(REVIEW_STATUS):
+        if ELIGIBLE_TAG not in tag_names(t):
+            continue
+        if is_parked(t["id"]):
+            log_line(f"  ⏭ review task {t['id']} PARKED (cap hit) — skipping, awaiting founder")
+            continue
+        review_jobs.append(t)
+
+    # TO-FIX lane: auto-route back to the OWNING hat to fix (unless parked).
+    fix_jobs = []
+    for t in fetch_tasks_by_status(TOFIX_STATUS):
+        if ELIGIBLE_TAG not in tag_names(t):
+            continue
+        if is_parked(t["id"]):
+            log_line(f"  ⏭ to-fix task {t['id']} PARKED (cap hit) — skipping, awaiting founder")
+            continue
+        ok, hat = dispatchable_hat(t)
+        if not ok:
+            log_line(f"  · to-fix task {t['id']} not routable: {hat}")
+            continue
+        fix_jobs.append((t, hat))
+
+    if not review_jobs and not fix_jobs:
+        log_line("review-lane: nothing in review/to-fix (agent-ready)")
+        return
+
+    log_line(f"review-lane: {len(review_jobs)} to review, {len(fix_jobs)} to re-fix; concurrency={concurrency}")
+    sem = threading.Semaphore(concurrency)
+    threads = []
+
+    def review_worker(task):
+        with sem:
+            # Reviewer is read-only but still must not run while a writer mutates the
+            # same repo — take the per-repo lock (keyed by the owning hat's repo).
+            _, hat = dispatchable_hat(task)
+            lock = RepoLock(hat if hat else "quinn")
+            if not lock.acquire():
+                log_line(f"  ⏸ review task {task['id']} SKIPPED — repo lock held (writer active)")
+                return
+            try:
+                launch_reviewer(task, timeout_s, live)
+            finally:
+                lock.release()
+
+    def fix_worker(task, hat):
+        with sem:
+            lock = RepoLock(hat)
+            if not lock.acquire():
+                log_line(f"  ⏸ to-fix {hat} task {task['id']} SKIPPED — repo lock held")
+                return
+            try:
+                launch_hat(task, hat, timeout_s, live)   # high-risk finish -> 'review' -> re-triggers Atlas
+            finally:
+                lock.release()
+
+    for task in review_jobs:
+        th = threading.Thread(target=review_worker, args=(task,), daemon=True)
+        th.start(); threads.append(th); time.sleep(0.2)
+    for task, hat in fix_jobs:
+        th = threading.Thread(target=fix_worker, args=(task, hat), daemon=True)
+        th.start(); threads.append(th); time.sleep(0.2)
+    for th in threads:
+        th.join()
+
+
 def main():
     ap = argparse.ArgumentParser(description="Supervised autonomous hat dispatcher (dry-run by default).")
     ap.add_argument("--live", action="store_true",
@@ -384,6 +607,10 @@ def main():
     ap.add_argument("--interval", type=int, default=120, help="Seconds between polls when looping (default 120).")
     ap.add_argument("--concurrency", type=int, default=2, help="Max concurrent hat runs (default 2).")
     ap.add_argument("--timeout", type=int, default=1800, help="Per-run wall-clock timeout in seconds (default 1800).")
+    ap.add_argument("--review-lane", action="store_true",
+                    help="Dispatcher v2: also run the Atlas auto-review lane (review->Atlas, "
+                         "to-fix->owning hat, max 2 rounds). OFF by default so the live base "
+                         "dispatcher is unchanged until the founder opts in.")
     args = ap.parse_args()
 
     if not TOKEN:
@@ -391,16 +618,22 @@ def main():
         sys.exit(1)
 
     mode = "LIVE" if args.live else "DRY-RUN"
-    log_line(f"=== dispatcher start ({mode}) interval={args.interval}s concurrency={args.concurrency} timeout={args.timeout}s ===")
+    lanes = "to-do" + (" + review-lane(v2)" if args.review_lane else "")
+    log_line(f"=== dispatcher start ({mode}) lanes={lanes} interval={args.interval}s concurrency={args.concurrency} timeout={args.timeout}s ===")
     if not args.live:
         log_line("DRY-RUN: no hats will be launched. Pass --live (founder-initiated) to actually dispatch.")
 
-    if args.once:
+    def cycle():
         dispatch_once(args.concurrency, args.timeout, args.live)
+        if args.review_lane:
+            review_lane_once(args.concurrency, args.timeout, args.live)
+
+    if args.once:
+        cycle()
         return
     try:
         while True:
-            dispatch_once(args.concurrency, args.timeout, args.live)
+            cycle()
             time.sleep(args.interval)
     except KeyboardInterrupt:
         log_line("=== dispatcher stopped (SIGINT) ===")

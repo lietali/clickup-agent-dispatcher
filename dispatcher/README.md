@@ -138,3 +138,46 @@ fresh clone/rebuild reproduces it:
 
 No secrets are committed; the settings files reference the guard by absolute path and
 carry no tokens.
+
+## Dispatcher v2 — Atlas auto-review lane (opt-in, `--review-lane`)
+
+v2 closes the loop so finished work gets reviewed and rejected work re-routed, without
+the founder hand-launching a reviewer. It is **off by default** — the base to-do lane
+is unchanged unless you add `--review-lane`:
+
+```bash
+# base only (unchanged):        dispatcher.py --live
+# base + Atlas review lane (v2): dispatcher.py --live --review-lane
+```
+
+### What the review lane does each cycle (in addition to the to-do lane)
+- **`review` + `agent-ready`** → launches **Atlas as REVIEWER** (orchestrator profile),
+  NOT the owning hat. Atlas runs under the strict **read-only** settings
+  (`settings.read-only.json`) and reads the branch/PR diff against the task's ACs, then
+  ends with a machine verdict line the dispatcher parses:
+  - `VERDICT: PASS` → dispatcher moves the task to **`final review`** (NEVER `complete`
+    — the founder still does the final approve).
+  - `VERDICT: FAIL — <reason>` → dispatcher moves it to **`to fix`** with a defect comment
+    addressed to the owning hat. (An unparseable/missing verdict is treated as FAIL —
+    fail-safe, never auto-passes.)
+- **`to fix` + `agent-ready`** → auto-routes back to the **owning hat** to fix. The hat
+  fixes and moves it back to `review`, which re-triggers Atlas.
+
+### Loop guard (max 2 rounds)
+Each Atlas verdict writes a durable marker into the task's own comments —
+`[DISPATCHER-V2-ROUND:N]`. The round count is read back from comments (no custom-field
+schema needed). After the **2nd** failed review the task is **PARKED**: moved to
+`to fix`, marked `[DISPATCHER-V2-PARKED]`, tagged for the founder, and NOT auto-relaunched.
+This prevents hat↔Atlas ping-pong burning tokens.
+
+### Safety
+- Atlas reviewer is **read-only** (same profile as `ask.py`): it cannot edit/commit/push/
+  deploy/migrate or set `complete`. The **dispatcher** owns every status transition.
+- Reviewer runs take the **per-repo lock** (won't run while a writer mutates the same
+  repo), count against `--concurrency`, and appear in the run log.
+- **Founder gate preserved:** PASS goes to `final review`, never `complete`. Only you
+  approve the final step.
+
+Requires `dispatcher/settings.read-only.json` and `/opt/data/.claude/hats/atlas.md`
+(both present). Verified: verdict parsing, round counter, park-at-2, and a live
+dry-run of both lanes.
