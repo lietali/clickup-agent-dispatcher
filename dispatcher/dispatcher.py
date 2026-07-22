@@ -43,6 +43,7 @@ Deps: requests (pinned in ../requirements.txt) + stdlib. Runs from the persisten
 """
 
 import argparse
+import contextlib
 import datetime
 import fcntl
 import json
@@ -52,6 +53,7 @@ import subprocess
 import sys
 import threading
 import time
+import uuid
 
 import requests
 
@@ -92,6 +94,7 @@ DIRS_MAP = os.path.join(HATS_DIR, "dirs.map")
 STATE_DIR = os.path.join(DATA_ROOT, ".claude", "dispatcher")   # locks + run log
 RUN_LOG = os.path.join(STATE_DIR, "runs.log")
 LOCK_DIR = os.path.join(STATE_DIR, "locks")
+WORKTREE_ROOT = os.path.join(STATE_DIR, "worktrees")           # throwaway per-run checkouts
 SETTINGS_DIR = HERE                                            # per-tier settings json
 GUARD_HOOK = os.path.join(HERE, "agent-guard.sh")
 
@@ -330,6 +333,63 @@ def resolve_repo_dir(task, hat):
     return hat_dir(hat) or DATA_ROOT
 
 
+def _git(repo, *args, check=True):
+    """Run a git command in `repo`; return CompletedProcess. Raises on failure if check."""
+    return subprocess.run(["git", "-C", repo, *args], capture_output=True, text=True,
+                          check=check)
+
+
+def default_branch(repo):
+    """Detect the repo's default branch. origin/HEAD isn't reliably set here, so probe
+    origin/main then origin/master (repos differ: clickup-setup=master, others=main)."""
+    for ref in ("origin/main", "origin/master"):
+        if _git(repo, "rev-parse", "--verify", "--quiet", ref, check=False).returncode == 0:
+            return ref.split("/", 1)[1]
+    return "main"
+
+
+@contextlib.contextmanager
+def isolated_worktree(repo_dir, task_id):
+    """Yield a throwaway git worktree off repo_dir's default branch, so a hat NEVER runs
+    in the shared live checkout (defect #7). Fresh from origin/<default>. Removed on exit
+    (branch too — the hat pushes its OWN named branch, which survives). If repo_dir isn't
+    a git repo (e.g. DATA_ROOT fallback), yield it unchanged — nothing to isolate."""
+    if _git(repo_dir, "rev-parse", "--is-inside-work-tree", check=False).returncode != 0:
+        yield repo_dir
+        return
+    os.makedirs(WORKTREE_ROOT, exist_ok=True)
+    base = default_branch(repo_dir)
+    _git(repo_dir, "fetch", "-q", "origin", base, check=False)
+    wt = os.path.join(WORKTREE_ROOT, f"{os.path.basename(repo_dir.rstrip('/'))}-{task_id}-{uuid.uuid4().hex[:8]}")
+    tmp_branch = f"wt/{task_id}-{uuid.uuid4().hex[:6]}"
+    _git(repo_dir, "worktree", "add", "--detach", wt, f"origin/{base}")
+    log_line(f"  🌳 isolated worktree {os.path.basename(wt)} @ origin/{base}")
+    try:
+        yield wt
+    finally:
+        # Force-remove the worktree; prune any stale admin entry. The hat's pushed branch
+        # lives on origin and is untouched by this.
+        _git(repo_dir, "worktree", "remove", "--force", wt, check=False)
+        _git(repo_dir, "worktree", "prune", check=False)
+        with contextlib.suppress(Exception):
+            _git(repo_dir, "branch", "-D", tmp_branch, check=False)
+
+
+def reap_stale_worktrees():
+    """On startup, remove any leaked worktrees from crashed runs (defect #7 cleanup AC)."""
+    if not os.path.isdir(WORKTREE_ROOT):
+        return
+    for repo in {hat_dir(h) for h in DISPATCHABLE if hat_dir(h)}:
+        _git(repo, "worktree", "prune", check=False)
+    leftovers = [d for d in os.listdir(WORKTREE_ROOT)
+                 if os.path.isdir(os.path.join(WORKTREE_ROOT, d))]
+    if leftovers:
+        log_line(f"startup: pruning {len(leftovers)} leaked worktree dir(s)")
+        for d in leftovers:
+            with contextlib.suppress(Exception):
+                subprocess.run(["rm", "-rf", os.path.join(WORKTREE_ROOT, d)], check=False)
+
+
 def settings_for(hat):
     """Path to the per-tier settings json (deny-list + guard hook)."""
     tier = "high-risk" if hat in HIGH_RISK else "low-risk"
@@ -404,8 +464,9 @@ def launch_hat(task, hat, timeout_s, live):
     # Live path: move to in-progress FIRST so a crash mid-run doesn't leave it re-pickable.
     set_status(task["id"], "in progress")
     try:
-        proc = subprocess.run(cmd, cwd=d, capture_output=True, text=True,
-                              timeout=timeout_s, stdin=subprocess.DEVNULL)
+        with isolated_worktree(d, task["id"]) as wt:   # defect #7: never the shared checkout
+            proc = subprocess.run(cmd, cwd=wt, capture_output=True, text=True,
+                                  timeout=timeout_s, stdin=subprocess.DEVNULL)
         full = proc.stdout or ""
         out = full[-4000:]
         report = f"🤖 Dispatched {hat} ({tier}) run — exit {proc.returncode}.\n\n{out}"
@@ -531,8 +592,9 @@ def launch_reviewer(task, timeout_s, live):
         return "dry-run"
 
     try:
-        proc = subprocess.run(cmd, cwd=d, capture_output=True, text=True,
-                              timeout=timeout_s, stdin=subprocess.DEVNULL)
+        with isolated_worktree(d, task["id"]) as wt:   # defect #7: reviewer isolated too
+            proc = subprocess.run(cmd, cwd=wt, capture_output=True, text=True,
+                                  timeout=timeout_s, stdin=subprocess.DEVNULL)
         out = (proc.stdout or "")
         verdict, detail = parse_verdict(out)
         tail = out[-3500:]
@@ -764,8 +826,10 @@ def main():
     if not args.live:
         log_line("DRY-RUN: no hats will be launched. Pass --live (founder-initiated) to actually dispatch.")
 
-    # Startup recovery: requeue tasks stranded 'in progress' by a prior killed run
-    # (safe now — the launcher reaped any lingering dispatcher child before we started).
+    # Startup recovery: clean any worktrees leaked by a crashed run (defect #7), then
+    # requeue tasks stranded 'in progress' by a prior killed run (defect #6). Both safe
+    # now — the launcher reaped any lingering dispatcher child before we started.
+    reap_stale_worktrees()
     recover_stranded(args.live)
 
     def cycle():
