@@ -319,7 +319,11 @@ def build_prompt(task, hat):
         f"Title: {task.get('name','')}\n\n"
         f"Description / Acceptance Criteria:\n{task.get('description','(none)')}\n\n"
         "Work only within your hat's scope. Stage only your own files (never `git add .`). "
-        "Never commit secrets. When done, summarize what you changed and the branch/PR."
+        "Never commit secrets. When done, summarize what you changed and the branch/PR.\n\n"
+        "DO NOT change the ClickUp status yourself and DO NOT run `orchestrator.py "
+        "complete` — the dispatcher advances the task to 'review' automatically when you "
+        "exit 0, and Atlas review + the founder own the move to 'final review'/'complete'. "
+        "If the work is already shipped or a no-op, just say so in your summary and exit 0."
     )
 
 
@@ -355,9 +359,13 @@ def launch_hat(task, hat, timeout_s, live):
         out = (proc.stdout or "")[-4000:]
         report = f"🤖 Dispatched {hat} ({tier}) run — exit {proc.returncode}.\n\n{out}"
         add_comment(task["id"], report)
-        if hat in HIGH_RISK:
-            set_status(task["id"], "review")
-        log_line(f"  ✓ {hat} task {task['id']} done (exit {proc.returncode})")
+        # On success, advance to 'review' for ALL hats (not just high-risk) so the v2
+        # Atlas review lane picks it up. A non-zero exit is left 'in progress' (the
+        # report comment surfaces it) so a crashed run isn't falsely reviewed.
+        if proc.returncode == 0:
+            set_status(task["id"], REVIEW_STATUS)
+        log_line(f"  ✓ {hat} task {task['id']} done (exit {proc.returncode}) → "
+                 f"{'review' if proc.returncode == 0 else 'left in progress'}")
         return f"exit {proc.returncode}"
     except subprocess.TimeoutExpired:
         add_comment(task["id"], f"🤖 Dispatched {hat} run TIMED OUT after {timeout_s}s. Left in progress for review.")
