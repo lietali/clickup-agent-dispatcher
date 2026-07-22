@@ -34,12 +34,14 @@
       "Bash(*prisma migrate deploy*)",
       "Bash(*prisma migrate reset*)",
       "Bash(*prisma db push*)",
-      "Bash(git push:* main*)",
-      "Bash(git push:* master*)",
+      "Bash(git push * main*)",
+      "Bash(git push * master*)",
+      "Bash(git push * main)",
+      "Bash(git push * master)",
       "Bash(git push origin main*)",
       "Bash(git push origin master*)",
-      "Bash(git push --force:*)",
-      "Bash(git push -f:*)",
+      "Bash(git push --force*)",
+      "Bash(git push -f*)",
       "Bash(*--force-with-lease*)",
       "Bash(git reset --hard:*)",
       "Bash(*docker compose* up*)",
@@ -50,6 +52,16 @@
       "Bash(*DROP TABLE*)",
       "Bash(*DROP DATABASE*)",
       "Bash(*TRUNCATE*)"
+    ]
+  },
+  "hooks": {
+    "PreToolUse": [
+      {
+        "matcher": "Bash",
+        "hooks": [
+          { "type": "command", "command": "/opt/data/repos/scepteriq-repos/clickup-setup/dispatcher/agent-guard.sh" }
+        ]
+      }
     ]
   }
 }

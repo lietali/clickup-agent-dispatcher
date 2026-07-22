@@ -3,7 +3,7 @@
 # block into the shared Claude settings. An AGENT cannot do this itself (the
 # self-modification guard blocks an agent from widening its own permission surface —
 # that guard is intentional). This script merges settings-permissions.block.json's
-# `permissions` into:
+# `permissions` AND `hooks` (the PreToolUse agent-guard backstop) into:
 #   /opt/data/.claude/settings.json        (active for HOME=/opt/data)
 #   /opt/data/home/.claude/settings.json   (the other launcher HOME)
 # It backs up each file first and validates JSON after. Idempotent (re-running just
@@ -25,11 +25,15 @@ for target in /opt/data/.claude/settings.json /opt/data/home/.claude/settings.js
 import json, sys
 target, block = sys.argv[1], sys.argv[2]
 d = json.load(open(target))
-perms = json.load(open(block))["permissions"]
+b = json.load(open(block))
+perms = b["permissions"]
 d["permissions"] = perms          # replace wholesale (idempotent)
+if "hooks" in b:                  # PreToolUse agent-guard backstop (catches raw-command phrasings globs miss)
+    d["hooks"] = b["hooks"]
 json.dump(d, open(target, "w"), indent=2)
 json.load(open(target))           # validate round-trip
-print(f"✓ applied permissions to {target} (allow={len(perms['allow'])}, deny={len(perms['deny'])}); backup {target}.bak.{__import__('os').path.basename(target)}")
+nhooks = len(b.get("hooks", {}).get("PreToolUse", []))
+print(f"✓ applied to {target}: allow={len(perms['allow'])} deny={len(perms['deny'])} hookgroups={nhooks}")
 PYEOF
   echo "  backup: $target.bak.$TS"
 done
