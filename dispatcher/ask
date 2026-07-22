@@ -1,0 +1,11 @@
+#!/usr/bin/env bash
+# ask — fixed-path, correct-interpreter wrapper around ask.py, so a DISPATCHED hat can
+# initiate a hat-to-hat read-only question with ONE allow rule
+# (Bash(/opt/.../dispatcher/ask:*)) instead of allowing the venv python broadly.
+#
+# Same rationale as obs-ro/db-ro. ask.py launches a headless READ-ONLY sub-session of the
+# target hat (settings.read-only.json) and returns the answer inline. Depth-1 cap still
+# holds: the spawned sub-session runs read-only, which DENIES Bash(*ask.py*) — so it
+# cannot spawn another ask. This wrapper only lets the top-level dispatched hat ask once.
+exec /opt/data/.claude/venv/bin/python \
+  /opt/data/repos/scepteriq-repos/clickup-setup/dispatcher/ask.py "$@"

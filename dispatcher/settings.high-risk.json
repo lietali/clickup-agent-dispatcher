@@ -26,6 +26,13 @@
       "Read(**/.env.*)",
       "Edit(**/prod.env*)",
       "Write(**/prod.env*)"
+    ],
+    "allow": [
+      "Bash(/opt/data/repos/scepteriq-repos/clickup-setup/dispatcher/ask:*)",
+      "Bash(/opt/data/repos/scepteriq-repos/clickup-setup/dispatcher/obs-ro:*)",
+      "Bash(/opt/data/repos/scepteriq-repos/clickup-setup/dispatcher/db-ro:*)",
+      "Bash(/opt/data/home/.local/bin/gcx:*)",
+      "Bash(gcx:*)"
     ]
   },
   "hooks": {
@@ -33,7 +40,10 @@
       {
         "matcher": "Bash",
         "hooks": [
-          { "type": "command", "command": "/opt/data/repos/scepteriq-repos/clickup-setup/dispatcher/agent-guard.sh" }
+          {
+            "type": "command",
+            "command": "/opt/data/repos/scepteriq-repos/clickup-setup/dispatcher/agent-guard.sh"
+          }
         ]
       }
     ]

@@ -1,0 +1,9 @@
+# <hat>=<directory> — container layout, LOCAL repo names
+atlas=/opt/data/repos/scepteriq-repos
+leo=/opt/data/repos/scepteriq-repos/scepterIQ
+dianne=/opt/data/repos/scepteriq-repos/scepterIQ
+vera=/opt/data/repos/scepteriq-repos/ws-bridge
+iris=/opt/data/repos/scepteriq-repos/scepteriq-landing
+marcus=/opt/data/repos/scepteriq-repos/scepteriq-landing
+sarah=/opt/data/repos/scepteriq-repos/scepteriq-landing
+quinn=/opt/data/repos/scepteriq-repos/scepteriq-deploy
