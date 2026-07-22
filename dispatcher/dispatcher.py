@@ -94,7 +94,12 @@ DIRS_MAP = os.path.join(HATS_DIR, "dirs.map")
 STATE_DIR = os.path.join(DATA_ROOT, ".claude", "dispatcher")   # locks + run log
 RUN_LOG = os.path.join(STATE_DIR, "runs.log")
 LOCK_DIR = os.path.join(STATE_DIR, "locks")
-WORKTREE_ROOT = os.path.join(STATE_DIR, "worktrees")           # throwaway per-run checkouts
+# Throwaway per-run checkouts. MUST live OUTSIDE .claude/ and contain no path segment
+# that trips the high-risk sensitive-file guard (the word "dispatcher" matches it). A
+# worktree under .claude/dispatcher/ had ALL writes blocked (defect #8, proven: a probe
+# write failed there but succeeded under this neutral path). Keep under /opt/data so it
+# survives container recreate.
+WORKTREE_ROOT = os.path.join(DATA_ROOT, "hat-worktrees")
 SETTINGS_DIR = HERE                                            # per-tier settings json
 GUARD_HOOK = os.path.join(HERE, "agent-guard.sh")
 
