@@ -94,11 +94,13 @@ DIRS_MAP = os.path.join(HATS_DIR, "dirs.map")
 STATE_DIR = os.path.join(DATA_ROOT, ".claude", "dispatcher")   # locks + run log
 RUN_LOG = os.path.join(STATE_DIR, "runs.log")
 LOCK_DIR = os.path.join(STATE_DIR, "locks")
-# Throwaway per-run checkouts. MUST live OUTSIDE .claude/ and contain no path segment
-# that trips the high-risk sensitive-file guard (the word "dispatcher" matches it). A
-# worktree under .claude/dispatcher/ had ALL writes blocked (defect #8, proven: a probe
-# write failed there but succeeded under this neutral path). Keep under /opt/data so it
-# survives container recreate.
+# Throwaway per-run checkouts. MUST live OUTSIDE .claude/ — Claude Code protects its own
+# .claude/ config dir from writes, so any worktree under it had ALL hat writes blocked
+# (defect #8). Root cause confirmed by one-variable probe: a worktree with 'dispatcher'
+# in the path but NOT under .claude/ wrote fine; one under .claude/ (no 'dispatcher') was
+# blocked. (An earlier probe wrongly blamed the word 'dispatcher' — a hat even confabulated
+# that as its block reason; the real trigger is .claude/.) Avoiding guard trigger words is
+# still good defense-in-depth. Keep under /opt/data so it survives container recreate.
 WORKTREE_ROOT = os.path.join(DATA_ROOT, "hat-worktrees")
 SETTINGS_DIR = HERE                                            # per-tier settings json
 GUARD_HOOK = os.path.join(HERE, "agent-guard.sh")
