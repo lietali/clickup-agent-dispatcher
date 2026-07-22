@@ -1,0 +1,68 @@
+{
+  "$comment": "READ-ONLY settings profile for ask.py hat-to-hat sessions. `allow` lets the asked hat run its OWN read tools WITHOUT a prompt (headless has no approver, so read tools must be explicitly allowed or they're effectively denied). `deny` blocks every state-changing op and wins over allow. Also: file-mutation tools removed via ask.py --disallowedTools (Write/Edit/NotebookEdit/MultiEdit); ask.py/dispatcher.py re-invocation denied so an asked session cannot spawn another (depth-1); agent-guard PreToolUse hook is the raw-command backstop.",
+  "permissions": {
+    "allow": [
+      "Bash(/opt/data/repos/scepteriq-repos/clickup-setup/dispatcher/obs-ro:*)",
+      "Bash(/opt/data/home/.local/bin/gcx:*)",
+      "Bash(gcx:*)",
+      "Bash(git status:*)",
+      "Bash(git diff:*)",
+      "Bash(git log:*)",
+      "Bash(git show:*)",
+      "Bash(git branch:*)",
+      "Bash(cat:*)",
+      "Bash(ls:*)",
+      "Bash(grep:*)",
+      "Bash(head:*)",
+      "Bash(tail:*)",
+      "Bash(rg:*)"
+    ],
+    "deny": [
+      "Bash(git commit:*)",
+      "Bash(git add:*)",
+      "Bash(git push:*)",
+      "Bash(git merge:*)",
+      "Bash(git rebase:*)",
+      "Bash(git reset:*)",
+      "Bash(git checkout:*)",
+      "Bash(git stash:*)",
+      "Bash(*prisma migrate deploy*)",
+      "Bash(*prisma migrate reset*)",
+      "Bash(*prisma migrate dev*)",
+      "Bash(*prisma db push*)",
+      "Bash(*prisma db seed*)",
+      "Bash(*docker compose* up*)",
+      "Bash(*docker-compose* up*)",
+      "Bash(docker rm:*)",
+      "Bash(docker stop:*)",
+      "Bash(docker kill:*)",
+      "Bash(docker restart:*)",
+      "Bash(*DROP TABLE*)",
+      "Bash(*DROP DATABASE*)",
+      "Bash(*TRUNCATE*)",
+      "Bash(*INSERT INTO*)",
+      "Bash(*UPDATE *SET*)",
+      "Bash(*DELETE FROM*)",
+      "Bash(ssh:*)",
+      "Bash(*ask.py*)",
+      "Bash(*dispatcher.py*)",
+      "Bash(*dispatcher-launch*)",
+      "Bash(*apply-permissions*)",
+      "Read(**/prod.env*)",
+      "Read(**/.env)",
+      "Read(**/.env.*)",
+      "Edit(**)",
+      "Write(**)"
+    ]
+  },
+  "hooks": {
+    "PreToolUse": [
+      {
+        "matcher": "Bash",
+        "hooks": [
+          { "type": "command", "command": "/opt/data/repos/scepteriq-repos/clickup-setup/dispatcher/agent-guard.sh" }
+        ]
+      }
+    ]
+  }
+}

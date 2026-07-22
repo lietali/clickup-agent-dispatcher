@@ -1,0 +1,11 @@
+#!/usr/bin/env bash
+# obs-ro — fixed-path, correct-interpreter wrapper around observability/obs.py for the
+# ask.py read-only channel. Baking BOTH variables (which python, which path) into one
+# script means the read-only settings profile needs exactly ONE allow rule
+# (Bash(/opt/.../dispatcher/obs-ro:*)) and the asked hat has exactly one command form
+# to invoke — no guessing, no permission-gating misses in the headless channel.
+#
+# The obs.py it calls is read-only by token scope (Sentry/PostHog/GA4/GSC). This
+# wrapper adds no new access; it only removes interpreter/path ambiguity.
+exec /opt/data/.claude/venv/bin/python \
+  /opt/data/repos/scepteriq-repos/clickup-setup/observability/obs.py "$@"
