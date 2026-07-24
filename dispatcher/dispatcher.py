@@ -64,7 +64,7 @@ CLICKUP_SETUP = os.path.dirname(HERE)
 # structured mention is the ONLY comment form that fires ClickUp's email/in-app notify;
 # a plain "@founder" in comment_text pings nobody. Used by the founder-escalation paths.
 sys.path.insert(0, CLICKUP_SETUP)
-from clickup_mention import build_mention_payload, founder_user_id
+from clickup_mention import build_mention_payload, founder_user_id, apply_hat_tag
 
 # ---------------------------------------------------------------------------
 # Config / secrets — reuse orchestrator's gitignored .env (same token file).
@@ -181,7 +181,11 @@ def set_status(task_id, status):
                 json={"status": status})
 
 
-def add_comment(task_id, text):
+def add_comment(task_id, text, hat_name=None):
+    # Attribute to the acting hat/atlas on the shared Hermes account (869e916fm). The
+    # dispatcher posts from its OWN process (HAT_NAME not in its env), so pass hat_name
+    # explicitly. No-op if hat_name is None and HAT_NAME unset, or text already tagged.
+    text = apply_hat_tag(text, name=hat_name)
     return _req("POST", f"{API_BASE}/task/{task_id}/comment", headers=HEADERS,
                 json={"comment_text": text, "notify_all": False})
 
@@ -473,13 +477,17 @@ def launch_hat(task, hat, timeout_s, live):
     # Live path: move to in-progress FIRST so a crash mid-run doesn't leave it re-pickable.
     set_status(task["id"], "in progress")
     try:
+        # HAT_NAME tells the hat's orchestrator.py comment paths which tag to prepend
+        # (869e916fm). Passed per-subprocess (never via the shared dispatcher env, which
+        # concurrency=2 would race). Merge onto the inherited env, don't replace it.
+        hat_env = {**os.environ, "HAT_NAME": hat}
         with isolated_worktree(d, task["id"]) as wt:   # defect #7: never the shared checkout
             proc = subprocess.run(cmd, cwd=wt, capture_output=True, text=True,
-                                  timeout=timeout_s, stdin=subprocess.DEVNULL)
+                                  timeout=timeout_s, stdin=subprocess.DEVNULL, env=hat_env)
         full = proc.stdout or ""
         out = full[-4000:]
         report = f"🤖 Dispatched {hat} ({tier}) run — exit {proc.returncode}.\n\n{out}"
-        add_comment(task["id"], report)
+        add_comment(task["id"], report, hat_name=hat)
         # exit-0 alone does NOT mean success. Key the transition on the hat's RESULT:
         # self-report (fail-safe: a non-zero exit OR a missing/BLOCKED line does NOT
         # advance to review — so a crashed or blocked run is never falsely reviewed).
@@ -601,16 +609,17 @@ def launch_reviewer(task, timeout_s, live):
         return "dry-run"
 
     try:
+        atlas_env = {**os.environ, "HAT_NAME": "atlas"}   # reviewer comments tagged [atlas]
         with isolated_worktree(d, task["id"]) as wt:   # defect #7: reviewer isolated too
             proc = subprocess.run(cmd, cwd=wt, capture_output=True, text=True,
-                                  timeout=timeout_s, stdin=subprocess.DEVNULL)
+                                  timeout=timeout_s, stdin=subprocess.DEVNULL, env=atlas_env)
         out = (proc.stdout or "")
         verdict, detail = parse_verdict(out)
         tail = out[-3500:]
         if verdict == "PASS":
             add_comment(task["id"],
                         f"🔎 Atlas auto-review round {round_n}: PASS → final review. "
-                        f"[{ROUND_MARKER}:{round_n}]\n\n{tail}")
+                        f"[{ROUND_MARKER}:{round_n}]\n\n{tail}", hat_name="atlas")
             set_status(task["id"], FINAL_REVIEW_STATUS)   # NEVER 'complete' — founder approves
             log_line(f"  ✓ Atlas PASS → {FINAL_REVIEW_STATUS} (task {task['id']})")
             return "pass"
@@ -621,7 +630,7 @@ def launch_reviewer(task, timeout_s, live):
                         f"🔎 Atlas auto-review round {round_n}: FAIL — {detail or 'see notes'}. "
                         f"⛔ Reached the {MAX_REVIEW_ROUNDS}-round cap — PARKING in '{TOFIX_STATUS}', "
                         f"no more auto-relaunch. @founder please intervene. "
-                        f"[{ROUND_MARKER}:{round_n}] [{PARK_MARKER}]\n\n{tail}")
+                        f"[{ROUND_MARKER}:{round_n}] [{PARK_MARKER}]\n\n{tail}", hat_name="atlas")
             set_status(task["id"], TOFIX_STATUS)
             add_tag(task["id"], FOUNDER_TAG)   # flag for founder to filter/detect parked tasks
             # Real @-mention so the founder is actually EMAILED about the parked task.
@@ -634,12 +643,12 @@ def launch_reviewer(task, timeout_s, live):
         add_comment(task["id"],
                     f"🔎 Atlas auto-review round {round_n}: FAIL — {detail or 'see notes'}. "
                     f"→ '{TOFIX_STATUS}', owning hat please fix and move back to '{REVIEW_STATUS}'. "
-                    f"[{ROUND_MARKER}:{round_n}]\n\n{tail}")
+                    f"[{ROUND_MARKER}:{round_n}]\n\n{tail}", hat_name="atlas")
         set_status(task["id"], TOFIX_STATUS)
         log_line(f"  ✗ Atlas FAIL round {round_n} → {TOFIX_STATUS} (task {task['id']})")
         return "fail"
     except subprocess.TimeoutExpired:
-        add_comment(task["id"], f"🔎 Atlas review TIMED OUT after {timeout_s}s (round {round_n}). Left in '{REVIEW_STATUS}'.")
+        add_comment(task["id"], f"🔎 Atlas review TIMED OUT after {timeout_s}s (round {round_n}). Left in '{REVIEW_STATUS}'.", hat_name="atlas")
         log_line(f"  ⏱ Atlas review TIMEOUT task {task['id']}")
         return "timeout"
 

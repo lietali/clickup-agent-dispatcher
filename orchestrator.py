@@ -9,7 +9,7 @@ import os
 # Shared @-mention helper (real structured mention that fires ClickUp's email/in-app
 # notification — a plain "@name" in comment_text notifies nobody). See clickup_mention.py.
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from clickup_mention import post_mention, founder_user_id
+from clickup_mention import post_mention, founder_user_id, apply_hat_tag
 
 # ==================== CONFIGURATION ====================
 # Secrets are loaded from a gitignored `.env` (same file the ClickUp MCP reads),
@@ -67,7 +67,18 @@ def safe_request(method, url, **kwargs):
                 return None
 
 def safe_get(url, **kwargs): return safe_request("GET", url, **kwargs)
-def safe_post(url, **kwargs): return safe_request("POST", url, **kwargs)
+def safe_post(url, **kwargs):
+    # Single choke point for hat attribution (869e916fm): every comment this CLI posts
+    # via a {"comment_text": ...} body gets "[<hat>] " prepended from HAT_NAME (set by the
+    # dispatcher per launch). Done here — not at the 9 call sites — so no path can be
+    # missed. No-op when HAT_NAME is unset (human at the CLI) or text is already tagged.
+    # The structured @-mention path uses a "comment" array (no comment_text) and is tagged
+    # upstream in build_mention_payload, so it is untouched here (no double-prefix).
+    if url.endswith("/comment"):
+        body = kwargs.get("json")
+        if isinstance(body, dict) and "comment_text" in body:
+            body["comment_text"] = apply_hat_tag(body["comment_text"])
+    return safe_request("POST", url, **kwargs)
 def safe_put(url, **kwargs): return safe_request("PUT", url, **kwargs)
 def safe_delete(url, **kwargs): return safe_request("DELETE", url, **kwargs)
 

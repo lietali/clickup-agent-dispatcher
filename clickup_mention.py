@@ -38,10 +38,50 @@ CONFIG:
 """
 
 import os
+import re
 
 # Confirmed live via GET /api/v2/user (Ali, founder@example.com). Kept only as a
 # fallback default; the real source of truth is the CLICKUP_FOUNDER_USER_ID env var.
 _DEFAULT_FOUNDER_USER_ID = 123456789
+
+# --- Hat attribution prefix (task 869e916fm) -------------------------------------
+# All hats + Atlas + the orchestrator now post to ClickUp via the SHARED Hermes bot
+# account (task 869e87619), so every comment shows author "Hermes" and the founder
+# can't tell which hat did what. Fix: auto-prepend "[<hat>] " to every comment. The
+# dispatcher sets HAT_NAME when it launches a hat (or "atlas" for the reviewer); the
+# comment paths read it here and prepend. Relying on the model to remember a prefix
+# every time is fragile — this guarantees attribution at the tooling layer.
+_TAG_RE = re.compile(r"^\s*\[[^\]]+\]")   # already-tagged? (starts with "[something]")
+
+
+def hat_tag():
+    """Return the attribution tag for the current run, e.g. "[quinn]" / "[atlas]".
+
+    Source: the HAT_NAME env var the dispatcher sets per launch. Returns "" when unset
+    (a human running the CLI directly) so nothing is prefixed in that case — no bogus
+    tag on interactive use, and dispatcher system comments stay clean."""
+    name = (os.environ.get("HAT_NAME") or "").strip().lower()
+    return f"[{name}]" if name else ""
+
+
+def apply_hat_tag(text, name=None):
+    """Prepend "[<hat>] " to `text` for founder attribution on the shared Hermes account.
+
+    `name` explicitly sets the tag (used by the dispatcher's OWN posts, where HAT_NAME is
+    not in its process env and concurrency makes mutating os.environ unsafe). When `name`
+    is None, falls back to the HAT_NAME env var (the hat subprocess case).
+
+    No-ops when: no tag resolves (neither `name` nor HAT_NAME), or `text` already starts
+    with a "[...]" tag (so we never double-prefix an already-tagged or re-posted comment)."""
+    if text is None:
+        return text
+    if name:
+        tag = f"[{str(name).strip().lower()}]"
+    else:
+        tag = hat_tag()
+    if not tag or _TAG_RE.match(text):
+        return text
+    return f"{tag} {text}"
 
 
 def founder_user_id():
@@ -67,7 +107,9 @@ def build_mention_payload(text, user_id=None, notify_all=False):
     POST /task/{task_id}/comment.
     """
     uid = int(user_id) if user_id is not None else founder_user_id()
-    # A leading space after the tag keeps the message readable ("@Ali <text>").
+    # Attribute to the posting hat on the shared Hermes account (no-op if HAT_NAME unset
+    # or text already tagged), then keep a leading space so it renders "@Ali [hat] <text>".
+    text = apply_hat_tag(text)
     body = text if text.startswith(" ") else " " + text
     return {
         "comment": [
