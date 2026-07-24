@@ -19,6 +19,16 @@ INTERVAL="${DISPATCHER_INTERVAL:-120}"
 CONCURRENCY="${DISPATCHER_CONCURRENCY:-2}"
 TIMEOUT="${DISPATCHER_TIMEOUT:-1800}"
 
+# HOME pin (added 2026-07-24 after the s6 cutover). The hat system runs under
+# HOME=/opt/data — that is where git credentials, ssh config, and PATH resolve. The new
+# s6 `with-contenv` boot defaults HOME=/root, where git finds NO credentials and drops to
+# an interactive `Username for 'https://github.com':` prompt that hangs forever with no
+# TTY — silently wedging the whole dispatch loop. Pin HOME here so the dispatcher and
+# every hat it spawns inherit the correct home. GIT_TERMINAL_PROMPT=0 is belt-and-braces:
+# any future credential miss becomes a fast git failure the dispatcher can report, never a
+# hang. Embedded directly in the tmux command below so it does not depend on inherited env.
+HAT_HOME="/opt/data"
+
 # Prereqs — if anything's missing, log and exit 0 (don't break boot).
 command -v tmux >/dev/null 2>&1 || { echo "dispatcher-launch: tmux missing, skip"; exit 0; }
 [ -x "$VENV" ] || { echo "dispatcher-launch: venv python missing ($VENV), skip"; exit 0; }
@@ -49,6 +59,6 @@ if pgrep -f "$DISP_PAT" >/dev/null 2>&1; then
 fi
 
 tmux new-session -d -s "$SESSION" \
-  "$VENV $DISP --live --review-lane --interval $INTERVAL --concurrency $CONCURRENCY --timeout $TIMEOUT 2>&1 | tee -a $LOG"
+  "HOME=$HAT_HOME GIT_TERMINAL_PROMPT=0 $VENV $DISP --live --review-lane --interval $INTERVAL --concurrency $CONCURRENCY --timeout $TIMEOUT 2>&1 | tee -a $LOG"
 echo "dispatcher-launch: started '$SESSION' (--live --review-lane interval=$INTERVAL concurrency=$CONCURRENCY timeout=$TIMEOUT)"
 exit 0
