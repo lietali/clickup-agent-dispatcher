@@ -107,6 +107,21 @@ GUARD_HOOK = os.path.join(HERE, "agent-guard.sh")
 
 ELIGIBLE_TAG = "agent-ready"
 
+# ---------------------------------------------------------------------------
+# Model pinning (founder ruling 2026-07-25) — SINGLE SOURCE OF TRUTH.
+# Every HEADLESS session runs Sonnet 5. The ONE exception is the Atlas review lane,
+# which runs Opus 5 because it is the quality gate that decides pass / to-fix.
+# Never leave a headless launch on the CLI's implicit default — "which model worked
+# this task" must be answerable from runs.log.
+# INTERACTIVE sessions are deliberately NOT pinned: the hat launchers and both
+# settings.json files stay model-free so the founder picks per session.
+# Both ids are live on the local gateway (http://127.0.0.1:9000/v1/models).
+# Each is env-overridable for a one-off escalation, e.g.
+#   HAT_WORKER_MODEL=claude-opus-5 ./dispatcher-launch.sh ...
+# ask.py imports WORKER_MODEL from here — do NOT duplicate these literals anywhere.
+WORKER_MODEL = os.environ.get("HAT_WORKER_MODEL", "claude-sonnet-5")   # all worker hats
+REVIEW_MODEL = os.environ.get("HAT_REVIEW_MODEL", "claude-opus-5")     # Atlas review lane ONLY
+
 # hat launcher name -> tier. atlas (orchestrator) is intentionally NOT dispatchable
 # (it plans/delegates, never implements).
 LOW_RISK = {"iris", "marcus", "sarah", "mark"}
@@ -459,6 +474,7 @@ def launch_hat(task, hat, timeout_s, live):
 
     cmd = [
         "claude", "-p", prompt,
+        "--model", WORKER_MODEL,          # pinned: every worker hat, both tiers (2026-07-25)
         "--append-system-prompt-file", prompt_file,
         "--settings", settings,
         "--permission-mode", "acceptEdits",
@@ -466,10 +482,12 @@ def launch_hat(task, hat, timeout_s, live):
         "--output-format", "text",
     ]
     tier = "HIGH-RISK" if hat in HIGH_RISK else "LOW-RISK"
-    log_line(f"▶ {hat} ({tier}) task {task['id']} :: {task.get('name','')[:60]}")
+    # Model goes in the run log so "which model worked this task" is answerable later.
+    log_line(f"▶ {hat} ({tier}) model={WORKER_MODEL} task {task['id']} :: {task.get('name','')[:60]}")
 
     if not live:
         log_line(f"  DRY-RUN — would cd {d} && run: claude -p <prompt> "
+                 f"--model {WORKER_MODEL} "
                  f"--append-system-prompt-file {prompt_file} --settings {settings} "
                  f"--permission-mode acceptEdits --disallowedTools {' '.join(disallowed)}")
         return "dry-run"
@@ -596,16 +614,21 @@ def launch_reviewer(task, timeout_s, live):
     prompt = build_review_prompt(task, round_n)
     cmd = [
         "claude", "-p", prompt,
+        "--model", REVIEW_MODEL,   # the ONLY headless lane allowed on Opus (quality gate)
         "--append-system-prompt-file", ATLAS_PROMPT_FILE,
         "--settings", READONLY_SETTINGS,          # reviewer is mechanically read-only
         "--permission-mode", "acceptEdits",
         "--disallowedTools", "WebFetch", "Write", "Edit", "MultiEdit", "NotebookEdit",
         "--output-format", "text",
     ]
-    log_line(f"🔎 ATLAS review round {round_n}/{MAX_REVIEW_ROUNDS} — task {task['id']} :: {task.get('name','')[:55]}")
+    log_line(f"🔎 ATLAS review round {round_n}/{MAX_REVIEW_ROUNDS} model={REVIEW_MODEL} — "
+             f"task {task['id']} :: {task.get('name','')[:55]}")
 
     if not live:
-        log_line(f"  DRY-RUN — would run Atlas reviewer (read-only) on {task['id']} in {d}")
+        log_line(f"  DRY-RUN — would run Atlas reviewer (read-only) on {task['id']} in {d} "
+                 f"with: claude -p <prompt> --model {REVIEW_MODEL} "
+                 f"--append-system-prompt-file {ATLAS_PROMPT_FILE} "
+                 f"--settings {READONLY_SETTINGS}")
         return "dry-run"
 
     try:
@@ -840,7 +863,9 @@ def main():
 
     mode = "LIVE" if args.live else "DRY-RUN"
     lanes = "to-do" + (" + review-lane(v2)" if args.review_lane else "")
-    log_line(f"=== dispatcher start ({mode}) lanes={lanes} interval={args.interval}s concurrency={args.concurrency} timeout={args.timeout}s ===")
+    log_line(f"=== dispatcher start ({mode}) lanes={lanes} interval={args.interval}s "
+             f"concurrency={args.concurrency} timeout={args.timeout}s "
+             f"worker-model={WORKER_MODEL} review-model={REVIEW_MODEL} ===")
     if not args.live:
         log_line("DRY-RUN: no hats will be launched. Pass --live (founder-initiated) to actually dispatch.")
 
