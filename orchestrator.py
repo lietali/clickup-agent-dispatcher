@@ -185,20 +185,57 @@ def resolve_domain(input_type):
     if t in DOMAIN_MAP: return t
     return ALIAS_MAP.get(t, "app")
 
-def determine_target_list(task_name, tags):
-    # Check explicit tags first
+def domain_from_tags(tags):
+    """Best-effort: find a hat/domain among a task's tags. Accepts a real domain
+    key ("ops"), an alias ("infra"), or an agent name ("Quinn") — all of which
+    `delegate` writes as tags. Returns None when nothing usable is present."""
+    for t in tags or []:
+        if not isinstance(t, str):
+            continue
+        k = t.strip().lower()
+        if k in DOMAIN_MAP:
+            return k
+        if k in ALIAS_MAP:
+            return ALIAS_MAP[k]
+    return None
+
+def determine_target_list(task_name, tags, domain=None):
+    """Resolve which ClickUp list a task belongs in.
+
+    PRECEDENCE (highest wins) — 869e9a8yf:
+      1. Explicit TRIAGE TAGS ("bug" -> Bugs, "feature"/"idea" -> Feature
+         Requests, "server" -> WS-Bridge Server). Intentional triage override.
+      2. The caller's DOMAIN, resolved through DOMAIN_MAP[domain]["list"].
+         DOMAIN_MAP is the SINGLE source of truth for domain -> list; this
+         function never hardcodes a second copy of that mapping. If no domain
+         was passed we try to infer one from the tags.
+      3. TITLE KEYWORDS — only consulted when no usable domain exists. An
+         explicit domain always outranks incidental title wording, so a task
+         merely containing the word "fix" (e.g. an infra "fix the deploy env"
+         task) no longer gets dragged into Bugs.
+      4. LIST_APP as the last-resort default (no domain, no keyword match).
+    """
+    # 1. Explicit tags first.
     if "bug" in tags: return LIST_BUGS
     if "feature" in tags or "idea" in tags: return LIST_FEATURES
     if "server" in tags: return LIST_SERVER
-    
-    # Check task name keywords (whole words only)
+
+    # 2. Domain -> list, straight from DOMAIN_MAP.
+    d = domain or domain_from_tags(tags)
+    if d and d in DOMAIN_MAP:
+        mapped = DOMAIN_MAP[d].get("list")
+        if mapped:
+            return mapped
+
+    # 3. Title keywords (whole words only) — ONLY when the domain is unknown.
     name_lower = task_name.lower()
     import re
     words = set(re.findall(r'\w+', name_lower))
-    
+
     if "bug" in words or "fix" in words: return LIST_BUGS
     if "vera" in words: return LIST_SERVER
-    
+
+    # 4. Fallback.
     return LIST_APP
 
 def determine_correct_tags(task_name, current_tags):
@@ -224,12 +261,19 @@ def action_delegate(args):
         return
 
     agent = info['agent']
-    target_list_name = determine_target_list(args.name, [domain, args.type])
+    # Pass the resolved domain explicitly: DOMAIN_MAP[domain]["list"] is the default
+    # target, so ops/db/landing/copy/seo/growth land on their real list instead of
+    # falling through to ScepterIQ App (869e9a8yf).
+    target_list_name = determine_target_list(args.name, [domain, args.type], domain=domain)
     target_list_id = get_list_id(target_list_name)
     if not target_list_id:
         print(f"❌ Could not find list: {target_list_name}")
         return
 
+    # Priority is derived from the RESOLVED list, so it is now correct by
+    # construction: only a genuine Bugs/Features routing (explicit bug/feature/idea
+    # tag, or a keyword match when no domain was given) raises the priority. A bare
+    # "fix" in the title of a domain task no longer silently sets Urgent.
     priority = 3
     if target_list_name == LIST_BUGS: priority = 1
     if target_list_name == LIST_FEATURES: priority = 2
