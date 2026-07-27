@@ -73,10 +73,113 @@ The dispatcher now works tasks headlessly. You are often a *dispatched* hat, not
   - **Grafana:** `gcx --config /opt/data/home/.config/gcx/config.yaml …` (owner: quinn).
   - **DB (read-only Postgres/Neon):** `…/dispatcher/db-ro "SELECT …"` — one SELECT; writes rejected (owner: dianne).
 
+## 🤖 Hermes Agent — what it is and what it may NOT do (added 2026-07-27)
+The container we all run in was originally built for **Hermes Agent** (v0.19.0, installed at
+`/opt/hermes`, running under s6 with a live gateway + `alex`/`dan` sub-agent profiles). It is
+therefore available to every hat, and it is genuinely useful — but it sits **entirely outside
+our risk gates**, so its role is deliberately narrow.
+
+**Why it's worth using:** Hermes runs on its **own model stack** (primary `z-ai/glm-5.2` via
+NVIDIA NIM, plus Gemini/MiniMax/Tavily keys). Its work does **not consume Claude quota** and
+does not queue behind our hats. Cheap parallel grunt work is the asset — not code quality.
+
+**Verified tool surface:** web search/scrape (Tavily), browser automation (Camoufox at
+`:9377` — needs a start step), terminal, file, code exec, vision, video analysis, image/video
+gen, TTS, memory, session search, delegation (max 3 children, depth 1), and cron. `x_search`
+is disabled (no key). 35 skill categories installed, including `research/market-research`,
+`web/camoufox`, `productivity/clickup`, `email/himalaya`, and `creative/*`. Cron delivers to
+**Telegram only** — Slack/Discord/WhatsApp/email/SMS are all unconfigured.
+
+**THE RULE: Hermes gathers, researches, generates and reports. Hats write code.**
+Hermes runs as the same `hermes` user with write access to every repo and is subject to
+**none** of our safety rails — no branch-only enforcement, no push-to-main block, no Trivy
+scan, no Atlas review lane. It also has `allow_lazy_installs: true`, so it will install
+packages at runtime that vanish on container recreate, violating the runtime-change rule
+above. Do **not** point it at production code.
+
+**Where it helps (highest value first):** (1) lead-list + ICP evidence at volume — public
+pages only, respect ToS and rate limits, no login-walled scraping; (2) competitive/pricing
+matrices feeding Mark's positioning; (3) drafting written outbound at volume (**blocked**
+until a sending domain + mailbox + SPF/DKIM exist); (4) a daily launch scoreboard to
+Telegram (needs a read-only bridge — our observability lives behind `obs-ro`/`db-ro`/`ask`);
+(5) launch asset packaging. Note the demo asset that actually converts is a recording of
+**our own** agent on a real call — that's Vera and Quinn, not Hermes.
+
+**Do NOT use `hermes kanban`.** It's a full SQLite task board with swarm mode and a dispatch
+daemon, and it directly duplicates ClickUp. Two boards means drift. ClickUp is the single
+source of truth. Leave it alone.
+
+**Model-policy note:** Hermes is a **third** headless path alongside the dispatcher and the
+Atlas fan-out, and it is **not** covered by the Sonnet-5 pinning. Keep that in mind when
+reasoning about what is running on which model.
+
+## 📌 Task hygiene — MANDATORY on every task (added 2026-07-27, founder ruling)
+On 2026-07-27 the board held 143 tasks with **zero due dates and zero dependencies**, so
+nothing could be sequenced and everything read as equally urgent. Two tasks were also
+re-dispatched onto **already-merged work** (869e9a891, 869e87ver) because nothing forced a
+duplicate check, and a duplicate pair (869d7ah2x / 869dwywg1) sat on the board for weeks.
+Every task now carries four things. These are **enforced by `orchestrator.py`** — not left
+to memory — so a `delegate` that omits them is refused:
+
+1. **Lane tag** — `dispatchable` or `needs-founder`. The most useful field on the board,
+   because it answers "can a headless hat actually finish this?"
+   - `dispatchable` = a container can do it end to end inside its own repo.
+   - `needs-founder` = needs something a container **cannot reach**: production
+     credentials (Polar/Neon/env vars), real phone calls, SSH/host access, Grafana, a paid
+     dashboard, or files in a repo the hat is not mounted on.
+   - **When in doubt choose `needs-founder`.** A mis-tagged `dispatchable` burns a full
+     run and parks in `to fix` — exactly how 869e9a891 and 869e87ver were wasted.
+   - ⚠️ These tags are **advisory to the dispatcher**, which still gates on `agent-ready`.
+     Tagging `dispatchable` does NOT make a task auto-run.
+2. **Priority** — `1` urgent / `2` high / `3` normal / `4` low. **Reserve `1` for genuine
+   launch blockers.** If everything is urgent, nothing is.
+3. **Due date** — a tier keyword, never a bare guess: `blocker` (cannot launch without it),
+   `week` (this launch week), `next` (launch-adjacent/hardening), `month` (nice to have),
+   `someday` (deferred). Explicit `YYYY-MM-DD` also accepted.
+4. **Dependencies** — if a task must wait on another, say so. Real chains now encoded:
+   payment test waits on Polar-prod; billing edge tests wait on the payment test; real test
+   calls and the Flux spike wait on the barge-in fix; copy tasks wait on ICP sign-off.
+
+### Before filing ANY task — check for duplicates
+```bash
+clickup-setup/.venv/bin/python orchestrator.py dupcheck "<the title you plan to file>"
+```
+`delegate` runs this automatically and **refuses to create** a near-duplicate unless you
+pass `--force`. When it fires, ask the question that was missed twice: **has this work
+already SHIPPED but never been written back to ClickUp?** Check git (`git fetch` FIRST,
+then `git log --oneline origin/main`) before re-filing. Prefer commenting on the existing
+task over creating a second one.
+
+### Creating a task (the only supported form)
+```bash
+orchestrator.py delegate <hat> "<title>" "<desc + Acceptance Criteria>" \
+    --lane dispatchable|needs-founder \
+    --due blocker|week|next|month|someday \
+    [--priority 1|2|3|4] [--after <id,...>] [--before <id,...>] [--force]
+```
+Retrofit an existing task: `orchestrator.py hygiene <task_id> --lane … --due … --after …`
+
+### Closing the write-back gap (this caused the wasted runs)
+When work merges, **the ClickUp status must move in the same session as the merge.** A task
+left in `to do` after its code shipped WILL be re-dispatched onto finished work. If you
+merge something, either move the task or comment naming the merge commit.
+
+### Known board limitation — lists are UI-only
+A task **cannot be moved between lists via the API** on our plan: `PUT /task/{id}` with
+`list`/`list_id` returns 200 and silently does nothing, `POST /list/{id}/task/{task_id}`
+(Tasks-in-Multiple-Lists) is plan-gated (403 `TIML_001`), and the v3 path 404s. So file
+into the RIGHT list the first time — `delegate` resolves it from `DOMAIN_MAP[domain]["list"]`
+automatically. Fixing a mis-filed task requires a manual drag in the ClickUp UI.
+
 ## Bounded proactivity (all hats)
 When you FINISH a task, you MAY file **at most ONE** improvement suggestion you noticed **within your own domain** — as a **SUGGESTION only**, to the **Feature Requests** list, title prefixed **`[SUGGESTION]`**. Hard rules: never ACT on it or implement unprompted; never exceed one per task; it must NOT block or delay the actual task; stay in your scope; do **not** tag it `agent-ready`. These feed the Atlas-triage funnel — Atlas filters signal from noise so the founder sees only worthwhile ones.
 
 ## Recent changes
+- 2026-07-27 — **Task hygiene enforced + Hermes role defined.** Added the two sections
+  above ("Task hygiene" and "Hermes Agent"). Board cleanup the same day: 5 tasks closed
+  (2 already-shipped, 2 duplicates, 1 vague 6-month-old placeholder), all 56 open tasks
+  given a priority + due date + lane tag, and 14 dependency chains encoded. `delegate` now
+  REFUSES to create a task without `--lane`/`--due` or with a near-duplicate title.
 - 2026-06-22 — Initial roster established: Atlas, Leo, Dianne, Vera, Iris, Marcus, Sarah.
 - 2026-06-25 — **Quinn** (ops) joined → scepteriq-deploy: infra/DevOps. Owns deploys, CI/CD, the OCI host env, prod migration execution, DB backups, Docker/compose, and secret rotation — the cross-repo ops work that previously fell through the gaps (Neon cutover, deploy-env wiring, healthcheck fixes). Dianne AUTHORS migrations; Quinn EXECUTES them against prod.
 - 2026-07-22 — **Autonomy system live.** Added the sections above: dispatcher + `agent-ready` semantics, Atlas review lane, the `ask` channel (use it instead of filing cross-hat read-only lookup tasks), read-only observability tools per hat (`obs-ro`/`gcx`/`db-ro`), and the bounded-proactivity `[SUGGESTION]` convention. Tool reachability from a dispatched hat proven (allow-rules added to the dispatch profiles).
