@@ -170,6 +170,141 @@ ALIAS_MAP = {
     "positioning": "growth", "offer": "growth", "paid": "growth", "ads": "growth",
 }
 
+# ==================== TASK HYGIENE (869e9pe9j follow-up, 2026-07-27) ====================
+# Every task created through this CLI MUST carry: a lane tag, a priority, a due date.
+# Rationale: on 2026-07-27 the board had 143 tasks, ZERO due dates and ZERO dependencies,
+# so nothing could be sequenced and everything read as equally urgent. Two tasks were
+# also re-dispatched onto already-merged work because nothing forced a duplicate check.
+# These are enforced HERE (at the single creation choke point) rather than by asking
+# hats to remember, because a rule that depends on memory is a rule that drifts.
+
+# --- Lanes: can a headless dispatched hat actually finish this task? ---
+LANE_DISPATCHABLE = "dispatchable"   # a container can do it end to end
+LANE_FOUNDER = "needs-founder"       # needs prod creds / real calls / host access / cross-repo
+LANES = (LANE_DISPATCHABLE, LANE_FOUNDER)
+
+LANE_HELP = (
+    "dispatchable = a headless hat can finish it inside its own repo with no human step. "
+    "needs-founder = requires something a container cannot reach: production credentials "
+    "(Polar/Neon/env vars), real phone calls, SSH/host access, Grafana, a paid dashboard, "
+    "or files in a repo the hat is not mounted on. When in doubt choose needs-founder — "
+    "a mis-tagged dispatchable burns a full run and parks in 'to fix'."
+)
+
+# --- Due-date tiers (days from today). Keep the vocabulary small on purpose. ---
+DUE_TIERS = {
+    "blocker": 1,    # launch blocker: cannot ship without it
+    "week": 4,       # this launch week
+    "next": 11,      # launch-adjacent / hardening
+    "month": 25,     # nice to have
+    "someday": 65,   # deferred; revisit rather than delete
+}
+
+PRIORITY_NAMES = {1: "urgent", 2: "high", 3: "normal", 4: "low"}
+
+
+def due_from_tier(tier):
+    """Tier name or an explicit YYYY-MM-DD -> ClickUp epoch-ms (noon local)."""
+    if not tier:
+        return None
+    if tier in DUE_TIERS:
+        d = datetime.date.today() + datetime.timedelta(days=DUE_TIERS[tier])
+    else:
+        try:
+            d = datetime.datetime.strptime(tier, "%Y-%m-%d").date()
+        except ValueError:
+            return None
+    return int(datetime.datetime(d.year, d.month, d.day, 12, 0, 0).timestamp() * 1000)
+
+
+_STOPWORDS = {
+    # generic filler
+    "the", "a", "an", "to", "for", "of", "on", "in", "and", "or", "fix", "add",
+    "update", "make", "task", "with", "from", "into", "that", "this", "our",
+    "via", "per", "not", "new", "all", "any", "one", "its", "but", "are", "was",
+    # hat/agent names + triage markers: they appear in nearly every title as a
+    # prefix ("[Vera] [BUG][P1] ...") and would otherwise dominate the overlap.
+    "vera", "leo", "dianne", "quinn", "iris", "marcus", "sarah", "mark", "atlas",
+    "bug", "bugfix", "urgent", "money", "sec", "ops", "app", "infra", "copy", "seo",
+}
+
+
+def _title_tokens(title):
+    import re
+    words = re.findall(r"[a-z0-9]+", (title or "").lower())
+    return {w for w in words if len(w) > 2 and w not in _STOPWORDS}
+
+
+def _overlap_score(want, have):
+    """Containment, NOT Jaccard.
+
+    Jaccard was tried first and produced FALSE NEGATIVES on this board: our titles
+    carry long prefixes and parentheticals, so a short query against a 20-token
+    title scored 7/18 = 0.39 and slipped under the threshold even though every
+    query token matched. Containment (shared / smaller-set) is the right measure
+    when one title is a summary of the other, which is the duplicate shape we
+    actually get. The >=3 shared-token floor keeps short titles from matching on
+    one incidental word.
+    """
+    if not want or not have:
+        return 0.0
+    shared = want & have
+    if len(shared) < 3:
+        return 0.0
+    return len(shared) / min(len(want), len(have))
+
+
+def find_possible_duplicates(title, threshold=0.6):
+    """Return OPEN tasks whose titles overlap `title` enough to be worth a human look.
+
+    Deliberately not clever. It exists to stop the two failure modes we actually hit:
+    (a) filing a second task for work already on the board (869d7ah2x duplicated
+    869dwywg1 for weeks), and (b) filing a task for work that already SHIPPED but was
+    never written back to ClickUp (869e9a891 and 869e87ver were both re-dispatched onto
+    merged code). It is a PROMPT for a human check, not an authority — hence --force.
+    """
+    want = _title_tokens(title)
+    if not want:
+        return []
+    out = []
+    for lname in ALL_LIST_NAMES:
+        lid = get_list_id(lname)
+        if not lid:
+            continue
+        resp = safe_get(f"{API_BASE}/list/{lid}/task", headers=HEADERS,
+                        params={"subtasks": "true"})
+        if not resp or resp.status_code != 200:
+            continue
+        for t in resp.json().get("tasks", []):
+            score = _overlap_score(want, _title_tokens(t.get("name", "")))
+            if score >= threshold:
+                out.append((round(score, 2), t["id"], t["status"]["status"], t.get("name", "")))
+    return sorted(out, reverse=True)
+
+
+def apply_hygiene(task_id, lane=None, due=None, depends_on=None, blocks=None):
+    """Attach lane tag / due date / dependencies to a task that already exists."""
+    results = {}
+    if lane in LANES:
+        r = safe_post(f"{API_BASE}/task/{task_id}/tag/{lane}", headers=HEADERS)
+        results["lane"] = getattr(r, "status_code", None)
+        other = LANE_FOUNDER if lane == LANE_DISPATCHABLE else LANE_DISPATCHABLE
+        safe_delete(f"{API_BASE}/task/{task_id}/tag/{other}", headers=HEADERS)
+    if due:
+        r = safe_put(f"{API_BASE}/task/{task_id}", headers=HEADERS,
+                     json={"due_date": due, "due_date_time": False})
+        results["due"] = getattr(r, "status_code", None)
+    for dep in (depends_on or []):
+        r = safe_post(f"{API_BASE}/task/{task_id}/dependency", headers=HEADERS,
+                      json={"depends_on": dep})
+        results[f"waits_on:{dep}"] = getattr(r, "status_code", None)
+    for dep in (blocks or []):
+        r = safe_post(f"{API_BASE}/task/{task_id}/dependency", headers=HEADERS,
+                      json={"dependency_of": dep})
+        results[f"blocks:{dep}"] = getattr(r, "status_code", None)
+    return results
+
+
 # ==================== CORE FUNCTIONS ====================
 
 def get_list_id(list_name):
@@ -277,7 +412,38 @@ def action_delegate(args):
     priority = 3
     if target_list_name == LIST_BUGS: priority = 1
     if target_list_name == LIST_FEATURES: priority = 2
-    
+    # An explicit --priority always wins over the list-derived default.
+    if getattr(args, "priority", None):
+        priority = int(args.priority)
+
+    # --- DUPLICATE GATE (2026-07-27) ---------------------------------------
+    # Refuse to create a near-duplicate title unless the caller passes --force.
+    # This is the guard that would have prevented 869d7ah2x (duplicate of
+    # 869dwywg1) and the two re-dispatches onto already-merged work.
+    dupes = find_possible_duplicates(args.name)
+    if dupes and not getattr(args, "force", False):
+        print("🛑 NOT CREATED — possible duplicate(s) already on the board:\n")
+        for score, tid, status, name in dupes[:6]:
+            print(f"   {score:>4}  [{tid}]  ({status})  {name[:78]}")
+        print("\nBefore you re-file, check whether the work already SHIPPED but was never")
+        print("written back to ClickUp — that exact gap re-dispatched two finished tasks")
+        print("on 2026-07-27. Read the task, and prefer commenting on it over creating a")
+        print("second one. If this really is distinct work, re-run with --force.")
+        return
+
+    # --- HYGIENE GATE ------------------------------------------------------
+    lane = getattr(args, "lane", None)
+    if lane not in LANES:
+        print(f"🛑 NOT CREATED — --lane is required (one of: {', '.join(LANES)}).\n\n{LANE_HELP}")
+        return
+    due_ms = due_from_tier(getattr(args, "due", None))
+    if not due_ms:
+        print("🛑 NOT CREATED — --due is required. Use a tier "
+              f"({', '.join(DUE_TIERS)}) or an explicit YYYY-MM-DD.\n"
+              "  blocker=cannot launch without it, week=this launch week, "
+              "next=launch-adjacent, month=nice to have, someday=deferred.")
+        return
+
     desc = f"""
 # 🤖 Task for {agent}
 **Domain:** {domain.upper()}
@@ -289,19 +455,68 @@ def action_delegate(args):
 ---
 *Created via ScepterIQ Orchestrator*
     """
-    
+
     payload = {
         "name": f"[{agent}] {args.name}",
         "description": desc,
-        "tags": [agent, domain],
+        "tags": [agent, domain, lane],
         "status": "to do",
-        "priority": priority
+        "priority": priority,
+        "due_date": due_ms,
+        "due_date_time": False,
     }
-    
+
     print(f"🚀 Delegating to {agent} in [{target_list_name}]...")
     resp = safe_post(f"{API_BASE}/list/{target_list_id}/task", headers=HEADERS, json=payload)
-    if resp and resp.status_code == 200:
-        print(f"✅ Success: {resp.json()['url']}")
+    if not (resp and resp.status_code == 200):
+        print(f"❌ Create failed: {getattr(resp, 'status_code', 'no response')} "
+              f"{getattr(resp, 'text', '')[:200]}")
+        return
+    task = resp.json()
+    print(f"✅ Success: {task['url']}")
+    print(f"   lane={lane}  priority={PRIORITY_NAMES.get(priority, priority)}  "
+          f"due={datetime.datetime.fromtimestamp(due_ms/1000).strftime('%Y-%m-%d')}")
+
+    deps = [d for d in (getattr(args, "after", None) or "").split(",") if d.strip()]
+    blocks = [d for d in (getattr(args, "before", None) or "").split(",") if d.strip()]
+    if deps or blocks:
+        res = apply_hygiene(task["id"], depends_on=[d.strip() for d in deps],
+                            blocks=[d.strip() for d in blocks])
+        for k, v in res.items():
+            print(f"   {k} -> {v}")
+    else:
+        print("   ⚠️  no dependency set. If this task must wait on another (or blocks one),")
+        print("      add it now:  hygiene <task_id> --after <id>  /  --before <id>")
+
+
+# --- ACTION: HYGIENE (retrofit lane/due/deps onto an existing task) ---
+def action_hygiene(args):
+    due = due_from_tier(args.due) if args.due else None
+    if args.due and not due:
+        print(f"❌ Bad --due '{args.due}'. Use a tier ({', '.join(DUE_TIERS)}) or YYYY-MM-DD.")
+        return
+    if args.priority:
+        safe_put(f"{API_BASE}/task/{args.task_id}", headers=HEADERS,
+                 json={"priority": int(args.priority)})
+    res = apply_hygiene(
+        args.task_id,
+        lane=args.lane,
+        due=due,
+        depends_on=[d.strip() for d in (args.after or "").split(",") if d.strip()],
+        blocks=[d.strip() for d in (args.before or "").split(",") if d.strip()],
+    )
+    print(f"🧹 hygiene {args.task_id}: {res or 'nothing to do'}")
+
+
+# --- ACTION: DUPCHECK (run the duplicate scan without creating anything) ---
+def action_dupcheck(args):
+    dupes = find_possible_duplicates(args.title)
+    if not dupes:
+        print("✅ No near-duplicate open task found. Safe to file.")
+        return
+    print("⚠️  Possible duplicates — read these BEFORE filing:\n")
+    for score, tid, status, name in dupes[:10]:
+        print(f"   {score:>4}  [{tid}]  ({status})  {name[:78]}")
 
 # --- ACTION: FEATURE ---
 def action_feature(args):
@@ -612,11 +827,40 @@ if __name__ == "__main__":
     p_roster = subparsers.add_parser("roster")
     p_roster.set_defaults(func=action_roster)
 
-    p_del = subparsers.add_parser("delegate")
+    p_del = subparsers.add_parser(
+        "delegate",
+        help="create a task. --lane and --due are REQUIRED; near-duplicate titles are refused.")
     p_del.add_argument("type")
     p_del.add_argument("name")
     p_del.add_argument("prompt")
+    p_del.add_argument("--lane", choices=list(LANES), required=False,
+                       help=LANE_HELP)
+    p_del.add_argument("--due", required=False,
+                       help=f"tier ({', '.join(DUE_TIERS)}) or YYYY-MM-DD")
+    p_del.add_argument("--priority", choices=["1", "2", "3", "4"], required=False,
+                       help="1=urgent (launch blocker only) 2=high 3=normal 4=low")
+    p_del.add_argument("--after", default="",
+                       help="comma-separated task ids this task WAITS ON")
+    p_del.add_argument("--before", default="",
+                       help="comma-separated task ids this task BLOCKS")
+    p_del.add_argument("--force", action="store_true",
+                       help="create even if a near-duplicate title exists (say why in the desc)")
     p_del.set_defaults(func=action_delegate)
+
+    p_hyg = subparsers.add_parser(
+        "hygiene", help="retrofit lane/due/priority/dependencies onto an EXISTING task")
+    p_hyg.add_argument("task_id")
+    p_hyg.add_argument("--lane", choices=list(LANES))
+    p_hyg.add_argument("--due", help=f"tier ({', '.join(DUE_TIERS)}) or YYYY-MM-DD")
+    p_hyg.add_argument("--priority", choices=["1", "2", "3", "4"])
+    p_hyg.add_argument("--after", default="", help="task ids this task WAITS ON")
+    p_hyg.add_argument("--before", default="", help="task ids this task BLOCKS")
+    p_hyg.set_defaults(func=action_hygiene)
+
+    p_dup = subparsers.add_parser(
+        "dupcheck", help="scan the board for near-duplicate titles before filing")
+    p_dup.add_argument("title")
+    p_dup.set_defaults(func=action_dupcheck)
 
     p_feat = subparsers.add_parser("feature")
     p_feat.add_argument("title")
