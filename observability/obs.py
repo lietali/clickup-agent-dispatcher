@@ -16,7 +16,7 @@ observability/README.md):
   gsc      (search performance)    -> Sarah (seo), Marcus (copy)
 
 Usage:
-  obs.py sentry issues [--project P] [--days N]
+  obs.py sentry issues [--project P] [--days N] [--json]
   obs.py posthog events [--days N]
   obs.py posthog query "<HogQL>"
   obs.py ga4 sessions [--property app|landing] [--days N]
@@ -63,25 +63,51 @@ def _need(*keys):
 
 
 # --------------------------------------------------------------------------- Sentry
-def sentry_issues(project=None, days=14, limit=10):
+def _sentry_stats_period(days):
+    """Map a day count onto a statsPeriod the Sentry API actually accepts.
+
+    The project-issues endpoint only allows '', '24h' and '14d'. Any other
+    value — including the '7d' you get from `--days 7` — is rejected with
+    HTTP 400 "Invalid stats_period". Snap to the nearest supported window
+    rather than building an invalid one.
+    """
+    return "24h" if days is not None and days <= 1 else "14d"
+
+
+def sentry_issues(project=None, days=14, limit=10, as_json=False):
     _need("SENTRY_AUTH_TOKEN", "SENTRY_ORG")
     tok = os.environ["SENTRY_AUTH_TOKEN"]
     org = os.environ["SENTRY_ORG"]
     base = os.environ.get("SENTRY_REGION_URL", "https://sentry.io").rstrip("/")
     projects = [project] if project else [p.strip() for p in os.environ.get("SENTRY_PROJECTS", "").split(",") if p.strip()]
     H = {"Authorization": f"Bearer {tok}"}
+    period = _sentry_stats_period(days)
+    collected = []
     for proj in projects:
-        q = urllib.parse.urlencode({"query": "is:unresolved", "statsPeriod": f"{days}d", "limit": limit})
+        q = urllib.parse.urlencode({"query": "is:unresolved", "statsPeriod": period, "limit": limit})
         r = requests.get(f"{base}/api/0/projects/{org}/{proj}/issues/?{q}", headers=H, timeout=25)
         if r.status_code != 200:
-            print(f"[{proj}] ❌ HTTP {r.status_code}: {r.text[:120]}")
+            # In --json mode keep stdout pure JSON so machine callers can parse
+            # it; per-project diagnostics go to stderr instead.
+            print(f"[{proj}] ❌ HTTP {r.status_code}: {r.text[:120]}",
+                  file=sys.stderr if as_json else sys.stdout)
             continue
         issues = r.json()
-        print(f"\n[{proj}] {len(issues)} unresolved, last {days}d:")
+        if as_json:
+            # Stamp the project slug on each issue: consumers route on it, and
+            # the per-project grouping is lost once the lists are merged.
+            for i in issues:
+                if not i.get("project"):
+                    i["project"] = {"slug": proj}
+            collected.extend(issues)
+            continue
+        print(f"\n[{proj}] {len(issues)} unresolved, last {period}:")
         for i in issues:
             print(f"  • [{i.get('count','?')}x] {i.get('title','')[:90]}  (last {i.get('lastSeen','?')[:10]})")
         if not issues:
             print("  (clean)")
+    if as_json:
+        print(json.dumps(collected))
 
 
 # --------------------------------------------------------------------------- PostHog
@@ -217,6 +243,8 @@ def main():
 
     s = sub.add_parser("sentry"); ss = s.add_subparsers(dest="cmd", required=True)
     si = ss.add_parser("issues"); si.add_argument("--project"); si.add_argument("--days", type=int, default=14)
+    si.add_argument("--json", action="store_true", dest="as_json",
+                    help="emit raw issue JSON on stdout (for machine consumers, e.g. the inbound watcher)")
 
     p = sub.add_parser("posthog"); ps = p.add_subparsers(dest="cmd", required=True)
     pe = ps.add_parser("events"); pe.add_argument("--days", type=int, default=7)
@@ -232,7 +260,7 @@ def main():
 
     a = ap.parse_args()
     if a.tool == "sentry" and a.cmd == "issues":
-        sentry_issues(a.project, a.days)
+        sentry_issues(a.project, a.days, as_json=a.as_json)
     elif a.tool == "posthog" and a.cmd == "events":
         posthog_events(a.days)
     elif a.tool == "posthog" and a.cmd == "query":
