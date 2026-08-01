@@ -40,10 +40,13 @@ sys.path.insert(0, HERE)
 import dispatcher as D  # noqa: E402
 
 READONLY_SETTINGS = os.path.join(HERE, "settings.read-only.json")
-# An ask sub-session is HEADLESS, so it runs the pinned worker model (Sonnet 5).
-# Reuse dispatcher.WORKER_MODEL — single source of truth, no duplicated literal; the
-# HAT_WORKER_MODEL env override therefore applies here too.
+# An ask sub-session is HEADLESS, so it runs the pinned worker model + fallback.
+# Reuse dispatcher's constants — single source of truth, no duplicated literal; the
+# HAT_WORKER_MODEL / HAT_WORKER_FALLBACK_MODEL env overrides therefore apply here too.
 ASK_MODEL = D.WORKER_MODEL
+# An `ask` that dies because the primary model blipped is a wasted round-trip for the
+# asking hat, and it cannot retry (depth-1 rule). ClickUp 869e9ahbc.
+ASK_FALLBACK_MODEL = D.WORKER_FALLBACK_MODEL
 ASK_LOG = os.path.join(D.STATE_DIR, "ask.log")
 ASK_LOCK_DIR = os.path.join(D.STATE_DIR, "ask-locks")
 MAX_CONCURRENCY = int(os.environ.get("ASK_CONCURRENCY", "3"))
@@ -135,6 +138,7 @@ def ask(hat, question, timeout_s):
         # Headless => Sonnet 5 (founder ruling 2026-07-25). Imported from dispatcher so
         # there is ONE source of truth for the id (and one env override, HAT_WORKER_MODEL).
         "--model", ASK_MODEL,
+        "--fallback-model", ASK_FALLBACK_MODEL,
         "--append-system-prompt-file", prompt_file,
         "--settings", READONLY_SETTINGS,
         "--permission-mode", "acceptEdits",   # deny-list still wins over acceptEdits
