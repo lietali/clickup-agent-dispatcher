@@ -490,6 +490,22 @@ def build_prompt(task, hat):
     )
 
 
+def _redact_prompt(cmd):
+    """Replace the value following '-p' with a placeholder, for DRY-RUN logging.
+    Finds '-p' by VALUE, not by a hardcoded index — an index (even a currently
+    correct one) drifts silently the moment a flag is inserted ahead of '-p' in the
+    cmd list, which is exactly the kind of drift this redaction exists to prevent."""
+    shown = list(cmd)
+    try:
+        i = shown.index("-p")
+        shown[i + 1] = "<prompt>"
+    except (ValueError, IndexError):
+        # '-p' not found or has no following token: redact everything after the
+        # binary rather than risk leaking a prompt into runs.log by omission.
+        shown = [shown[0], "<args redacted: -p not found>"] if shown else shown
+    return shown
+
+
 def launch_hat(task, hat, timeout_s, live):
     d = resolve_repo_dir(task, hat)   # repo:<tag> override, else hat's default repo
     prompt_file = os.path.join(HATS_DIR, f"{hat}.md")
@@ -517,7 +533,14 @@ def launch_hat(task, hat, timeout_s, live):
         # --fallback-model was added to cmd but not to the old hand-written string, so
         # dry-run understated the real invocation — the worst place for a lie, since
         # pre-flight verification is this flag's entire purpose.
-        shown = ["<prompt>" if i == 2 else c for i, c in enumerate(cmd)]
+        #
+        # Redaction finds the token AFTER "-p" rather than hardcoding an index. A
+        # hardcoded index (originally 2, correct today) would silently start leaking
+        # the prompt verbatim into runs.log the moment any flag is inserted before
+        # "-p" in cmd — the exact drift this whole rewrite exists to prevent, just
+        # moved one line down. Falling back to a fixed redaction if "-p" is somehow
+        # absent, so a future cmd shape can't leak the prompt by omission either.
+        shown = _redact_prompt(cmd)
         log_line(f"  DRY-RUN — would cd {d} && run: {shlex.join(shown)}")
         return "dry-run"
 
@@ -656,7 +679,7 @@ def launch_reviewer(task, timeout_s, live):
 
     if not live:
         # Same derivation as the worker path — see the comment there.
-        shown = ["<prompt>" if i == 2 else c for i, c in enumerate(cmd)]
+        shown = _redact_prompt(cmd)
         log_line(f"  DRY-RUN — would run Atlas reviewer (read-only) on {task['id']} "
                  f"in {d} with: {shlex.join(shown)}")
         return "dry-run"

@@ -375,6 +375,20 @@ def _docker(tk):
     # appears as a bare token anywhere, block. Read-only verbs (ps/logs/inspect/
     # config/df/ls) contain no mutating word, so they stay allowed.
     bare = [t.lower() for t in tk[1:] if not t.startswith("-")]
+    # `docker exec <container> <program> <args...>` — everything after the
+    # container name is ANOTHER PROGRAM'S argv, not docker's own verbs. The scan
+    # below reads bare tokens wherever they appear, so `docker exec app npm run
+    # build` (the single most common command in this project) was misread as
+    # docker verbs "run"/"build" and blocked; quoting the same payload
+    # (`sh -c "npm run build"`) passed, which is the tell that this was positional
+    # confusion, not intent. Truncating BEFORE the compose/mutation checks below
+    # means it also protects `docker compose exec app npm run build`. Nested GATED
+    # commands (rm, git, prisma...) are still caught: the outer _check_segment
+    # family loop scans every bare-token position across the WHOLE command line
+    # independently of this function, so `docker exec app rm -rf /var/lib` still
+    # blocks via `_rm`.
+    if "exec" in bare:
+        bare = bare[:bare.index("exec") + 2]        # keep 'exec' + container name
     is_compose = (tk[0].rsplit("/", 1)[-1] == "docker-compose" or "compose" in bare)
     if is_compose:
         hit = next((v for v in bare if v in COMPOSE_MUTATING), None)
@@ -441,6 +455,40 @@ GH_API_DANGEROUS = ("/dispatches", "/deployments", "/releases", "/protection",
 # while leaving `gh workflow run deploy.yml` open is backwards for a guard scoped to
 # NAIVE ops: nobody reaches for the REST form by accident. Keyed on subcommand+verb
 # so read verbs (`gh workflow list`, `gh release view`) stay allowed.
+# Flags across `gh` subcommands (not just `api`) that take a VALUE. Needed because
+# the old `bare`/`endpoint` extraction dropped only the flag TOKEN, not its value, so
+# the value itself became a positional and hid the real verb or endpoint:
+#   gh pr --repo o/r merge 5              -> "o/r" sat between "pr" and "merge"
+#   gh api -H "Accept: ..." -X POST /repos/o/r/pulls/5/comments
+#       -> the header VALUE contains "/" and was picked as the "endpoint"
+#   gh api --input body.json -X POST .../dispatches
+#       -> the input PATH was picked as the endpoint; the real /dispatches path
+#          was never reached
+GH_VALUE_FLAGS = {"-R", "--repo", "-H", "--header", "-F", "--field", "-f",
+                  "--raw-field", "--input", "-q", "--jq", "-t", "--template",
+                  "-X", "--method", "--hostname", "-L", "--limit", "-B", "--base",
+                  "-b", "--body", "-c", "--comment"}
+
+
+def _gh_positional(tk):
+    """Bare positional args after `gh`, with value-taking flags AND their values
+    dropped, plus message-flag values excluded (so a quoted --title/--body cannot
+    be misread as a subcommand or an endpoint)."""
+    msg = set(_message_value_indices(tk))
+    out, i = [], 1
+    while i < len(tk):
+        t = tk[i]
+        if i in msg:
+            i += 1
+            continue
+        if t.startswith("-"):
+            i += 1 if ("=" in t or t not in GH_VALUE_FLAGS) else 2
+            continue
+        out.append(t.lower())
+        i += 1
+    return out
+
+
 GH_BLOCKED = {("workflow", "run"), ("workflow", "enable"), ("workflow", "disable"),
               ("pr", "merge"), ("release", "create"), ("release", "delete"),
               ("release", "edit"), ("release", "upload"),
@@ -458,20 +506,20 @@ GH_BLOCKED = {("workflow", "run"), ("workflow", "enable"), ("workflow", "disable
 def _gh(tk):
     """`gh` mutates GitHub state outside every git push rule — a REST call can delete
     a protected branch and `gh workflow run` can trigger the prod deploy."""
-    # Drop message-flag VALUES first: `gh pr create --title "repo delete"` must not
-    # be read as the subcommand pair (repo, delete). Quoted multi-word values survive
-    # as one token anyway, but a one-word title would otherwise pair with its
-    # neighbour.
-    msg = set(_message_value_indices(tk))
-    bare = [t.lower() for i, t in enumerate(tk)
-            if i > 0 and not t.startswith("-") and i not in msg]
-    if not bare:
+    # `positional` drops value-taking flags AND their values (see GH_VALUE_FLAGS),
+    # not just the flag token — that gap let a flag VALUE stand in for the real verb
+    # or endpoint: `gh pr --repo o/r merge 5`, `gh workflow --repo o/r run
+    # deploy.yml`, and `gh api -H "Accept: ..." -X POST /repos/.../comments` (the
+    # header value contains "/" and was picked as the endpoint, false-blocking a
+    # benign comment post) all traced to this.
+    positional = _gh_positional(tk)
+    if not positional:
         return
-    if bare[0] != "api":
-        for j in range(len(bare) - 1):
-            if (bare[j], bare[j + 1]) in GH_BLOCKED:
-                _block(f"gh {bare[j]} {bare[j + 1]} (deploys/destroys or changes "
-                       "GitHub state outside the git push rules)")
+    if positional[0] != "api":
+        for j in range(len(positional) - 1):
+            if (positional[j], positional[j + 1]) in GH_BLOCKED:
+                _block(f"gh {positional[j]} {positional[j + 1]} (deploys/destroys "
+                       "or changes GitHub state outside the git push rules)")
         return
     method = None
     for i, t in enumerate(tk):
@@ -492,11 +540,11 @@ def _gh(tk):
     # the endpoint had no "/" so it fell through to the catch-all block — and GraphQL
     # is the only way to read PR review threads. Mutations are recognised by the
     # `mutation` keyword in the query rather than by the field flag.
-    if "graphql" in [t.lower() for t in _nonflags(tk[1:])]:
+    if "graphql" in positional[1:]:
         if any("mutation" in t.lower() for t in tk[1:]):
             _block("gh api graphql mutation (mutates GitHub state)")
         return
-    endpoint = next((t for t in _nonflags(tk[1:])[1:] if "/" in t), "")
+    endpoint = next((t for t in positional[1:] if "/" in t), "")
     low = endpoint.lower()
     if any(d in low for d in GH_API_DANGEROUS):
         _block(f"gh api {method} {endpoint} (deploys/destroys or changes protection, "

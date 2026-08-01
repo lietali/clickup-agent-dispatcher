@@ -427,6 +427,27 @@ check ALLOW 'cat secrets.test.ts'
 check ALLOW 'cat src/lib/id_map.ts'
 
 echo
+echo "═══ SIXTH REGRESSION SET — Atlas round 5 (2 areas, both false blocks + holes) ═══"
+# _gh: bare/endpoint extraction dropped only the flag TOKEN, not its VALUE, so a
+# value could stand in for the real verb or endpoint.
+check ALLOW 'gh api -H "Accept: application/vnd.github+json" -X POST /repos/o/r/pulls/5/comments -f body=hi'
+check BLOCK 'gh api --input /tmp/issues/body.json -X POST /repos/o/r/actions/workflows/deploy.yml/dispatches'
+check BLOCK 'gh pr --repo o/r merge 5'
+check BLOCK 'gh workflow --repo o/r run deploy.yml'
+check BLOCK 'gh -R o/r pr merge 5'
+# _docker: `docker exec <container> <program> <args>` scanned the CONTAINERIZED
+# PROGRAM's argv for docker/compose verbs. `npm run build` is the single most
+# common command in this project; quoting the same payload passed, which was the
+# tell this was positional confusion, not intent.
+check ALLOW 'docker exec app npm run build'
+check ALLOW 'docker compose exec app npm run build'
+check ALLOW 'docker exec alloy alloy run /etc/alloy/config.alloy'
+check ALLOW 'docker compose exec web npm run typecheck'
+# Nested gated commands after exec are still caught by the OUTER family scan.
+check BLOCK 'docker exec app rm -rf /var/lib'
+check BLOCK 'docker run -it ubuntu bash'
+
+echo
 echo "═══ ALLOW guards for the fixes above (must not over-block) ═══"
 check ALLOW 'ssh -i ~/.ssh/id_ed25519 oracle-zt uptime'
 check ALLOW 'ssh -i /home/x/.ssh/id_rsa oracle-zt "docker logs alloy"'
