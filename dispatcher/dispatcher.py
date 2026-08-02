@@ -275,6 +275,12 @@ MAX_REVIEW_ROUNDS = 2
 # durably in the task's own comment thread (no custom-field schema needed).
 ROUND_MARKER = "DISPATCHER-V2-ROUND"          # e.g. "[DISPATCHER-V2-ROUND:2]"
 PARK_MARKER = "DISPATCHER-V2-PARKED"          # written when the 2-round cap is hit
+UNPARK_MARKER = "DISPATCHER-V2-UNPARKED"      # supersedes a park (see is_parked).
+                                              # Deliberately NOT a superstring of
+                                              # PARK_MARKER: "[DISPATCHER-V2-PARKED]"
+                                              # does not occur inside
+                                              # "[DISPATCHER-V2-UNPARKED]", so the two
+                                              # bracketed tokens cannot be confused.
 FOUNDER_TAG = "founder"                       # ClickUp tag added on park so the founder
                                               # can filter parked-needs-intervention tasks
 
@@ -295,7 +301,74 @@ def get_review_round(task_id):
 
 
 def is_parked(task_id):
-    return any(PARK_MARKER in (c.get("comment_text", "") or "") for c in get_comments(task_id))
+    """True if the LATEST park/unpark marker on the task is a park.
+
+    Two fixes over the original one-liner, both found the hard way on 869eaed5n:
+
+    1. BRACKETED match only. The old check was `PARK_MARKER in comment_text`, which
+       meant "the dispatcher parked this" but MATCHED "anyone mentioned the word
+       anywhere". Writing an explanatory comment that named the marker in prose
+       silently parked the task for real — I did exactly that while documenting a
+       park, and the task was then skipped by the review lane for a reason that
+       existed only in my own prose. Both writers emit the bracketed form
+       (`[DISPATCHER-V2-PARKED]`), so match that and prose can discuss it freely.
+       This is the sixth occurrence of this file's recurring bug class: a pattern
+       broader than the thing it names.
+
+    2. NEWEST MARKER WINS, so a park is reversible. ClickUp offers no comment
+       delete through this integration, so a park used to be permanent — a task
+       parked by a transient failure could never be reviewed again, even after the
+       work was redone successfully. A superseding `[DISPATCHER-V2-UNPARKED]`
+       comment now clears it (see --unpark).
+
+    Comments are sorted by date explicitly: the API returns them NEWEST-FIRST, and
+    relying on that undocumented order would invert the whole decision. Within a
+    single comment the unpark check runs second so it wins, which lets an unpark
+    comment quote the park marker without re-parking itself.
+    """
+    parked = False
+    for c in sorted(get_comments(task_id), key=lambda c: int(c.get("date") or 0)):
+        text = c.get("comment_text", "") or ""
+        if f"[{PARK_MARKER}]" in text:
+            parked = True
+        if f"[{UNPARK_MARKER}]" in text:
+            parked = False
+    return parked
+
+
+def unpark_tasks(task_ids, live):
+    """Write a superseding unpark marker so a parked task can be auto-reviewed again.
+
+    Idempotent and side-effect-light by design: it writes ONE comment per task and
+    changes no status. The caller decides what happens next (the review lane will pick
+    the task up on its own once the park clears).
+
+    Deliberately does NOT remove FOUNDER_TAG, even though the park path adds it. A
+    `founder` tag on the task cannot be distinguished from one the founder applied by
+    hand, and silently stripping a founder's own filter tag is worse than leaving a
+    stale one. Reported instead so the human can drop it if they want.
+    """
+    for tid in task_ids:
+        if not is_parked(tid):
+            log_line(f"  · task {tid} is not parked — nothing to do")
+            continue
+        if not live:
+            log_line(f"  DRY-RUN — would write [{UNPARK_MARKER}] comment to task {tid}")
+            continue
+        # This comment must not itself re-park the task. is_parked checks the unpark
+        # token AFTER the park token within a single comment, so the unpark wins even
+        # here — but the bracketed park token is still avoided in the text below.
+        add_comment(tid,
+                    f"🔓 Park cleared by founder request. This supersedes the earlier "
+                    f"park marker, so the review lane will consider this task again. "
+                    f"[{UNPARK_MARKER}]")
+        still = is_parked(tid)
+        log_line(f"  🔓 unparked task {tid}" if not still
+                 else f"  ⚠️ task {tid} STILL reads as parked after unpark — investigate")
+        task = get_task(tid)
+        if task and FOUNDER_TAG in tag_names(task):
+            log_line(f"     note: '{FOUNDER_TAG}' tag left in place (cannot tell a "
+                     f"park-added tag from a founder-added one) — remove by hand if unwanted")
 
 
 def fetch_tasks_by_status(status):
@@ -555,13 +628,25 @@ def launch_hat(task, hat, timeout_s, live):
             proc = subprocess.run(cmd, cwd=wt, capture_output=True, text=True,
                                   timeout=timeout_s, stdin=subprocess.DEVNULL, env=hat_env)
         full = proc.stdout or ""
+        err = (proc.stderr or "").strip()
         out = full[-4000:]
-        report = f"🤖 Dispatched {hat} ({tier}) run — exit {proc.returncode}.\n\n{out}"
-        add_comment(task["id"], report, hat_name=hat)
         # exit-0 alone does NOT mean success. Key the transition on the hat's RESULT:
         # self-report (fail-safe: a non-zero exit OR a missing/BLOCKED line does NOT
         # advance to review — so a crashed or blocked run is never falsely reviewed).
         result, detail = parse_result(full)
+        report = f"🤖 Dispatched {hat} ({tier}) run — exit {proc.returncode}.\n\n{out}"
+        # stderr was captured here and silently DISCARDED until 2026-08-02, which blinded
+        # a real investigation three times over: task 869eaed5n ran 8 minutes, exited 0
+        # with EMPTY stdout and no RESULT line, and every answer as to WHY — the API
+        # condition that triggered the --fallback-model switch, and whether the primary
+        # was re-tried — went to stderr and was thrown away. The ClickUp comment read
+        # "exit 0." with nothing after it, so the failure was only diagnosable by digging
+        # out the raw session transcript. Surface stderr whenever the run did not cleanly
+        # self-report; kept OFF the happy path so successful runs carry no noise.
+        if err and (proc.returncode != 0 or result not in ("DONE", "NOOP")):
+            report += (f"\n\n--- stderr (last 1500 chars; stdout was {len(full)} "
+                       f"chars, RESULT={result or 'MISSING'}) ---\n{err[-1500:]}")
+        add_comment(task["id"], report, hat_name=hat)
         if proc.returncode != 0:
             result = "BLOCKED"
             detail = detail or f"non-zero exit {proc.returncode}"
@@ -690,8 +775,15 @@ def launch_reviewer(task, timeout_s, live):
             proc = subprocess.run(cmd, cwd=wt, capture_output=True, text=True,
                                   timeout=timeout_s, stdin=subprocess.DEVNULL, env=atlas_env)
         out = (proc.stdout or "")
+        rerr = (proc.stderr or "").strip()
         verdict, detail = parse_verdict(out)
         tail = out[-3500:]
+        # Same stderr blindness as the worker path (see launch_hat). `tail` feeds every
+        # verdict branch below, so appending here covers PASS/FAIL/cap without touching
+        # each one. Suppressed on a clean PASS to keep successful reviews noise-free.
+        if rerr and (proc.returncode != 0 or verdict != "PASS"):
+            tail += (f"\n\n--- stderr (last 1500 chars; stdout was {len(out)} chars, "
+                     f"verdict={verdict or 'UNPARSEABLE'}) ---\n{rerr[-1500:]}")
         if verdict == "PASS":
             add_comment(task["id"],
                         f"🔎 Atlas auto-review round {round_n}: PASS → final review. "
@@ -904,6 +996,14 @@ def main():
     ap.add_argument("--interval", type=int, default=120, help="Seconds between polls when looping (default 120).")
     ap.add_argument("--concurrency", type=int, default=2, help="Max concurrent hat runs (default 2).")
     ap.add_argument("--timeout", type=int, default=1800, help="Per-run wall-clock timeout in seconds (default 1800).")
+    ap.add_argument("--unpark", nargs="+", metavar="TASK_ID",
+                    help="Clear the park marker on one or more tasks (writes a superseding "
+                         "[DISPATCHER-V2-UNPARKED] comment), then exit without polling. A "
+                         "park was previously PERMANENT — ClickUp exposes no comment delete "
+                         "through this integration — so a task parked by a transient failure "
+                         "could never be auto-reviewed again even after the work was redone "
+                         "successfully. Honours --live: without it, reports what it would do "
+                         "and writes nothing.")
     ap.add_argument("--review-lane", action="store_true",
                     help="Dispatcher v2: also run the Atlas auto-review lane (review->Atlas, "
                          "to-fix->owning hat, max 2 rounds). OFF by default so the live base "
@@ -913,6 +1013,12 @@ def main():
     if not TOKEN:
         print("❌ CLICKUP_API_TOKEN missing (clickup-setup/.env). See HOW_TO_CLICKUP.md.", file=sys.stderr)
         sys.exit(1)
+
+    # One-shot admin action: unpark and exit. Deliberately BEFORE startup recovery and
+    # the poll loop — it must not also dispatch anything.
+    if args.unpark:
+        unpark_tasks(args.unpark, args.live)
+        return
 
     mode = "LIVE" if args.live else "DRY-RUN"
     lanes = "to-do" + (" + review-lane(v2)" if args.review_lane else "")
