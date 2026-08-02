@@ -448,6 +448,27 @@ check BLOCK 'docker exec app rm -rf /var/lib'
 check BLOCK 'docker run -it ubuntu bash'
 
 echo
+echo "═══ SEVENTH REGRESSION SET — Atlas round 6 (exec truncation matched flag values) ═══"
+# The round-5 exec truncation tested `"exec" in bare`, but `bare` KEEPS flag values.
+# A value-taking flag whose value is literally "exec" (a compose project/context/host
+# named "exec") tripped the truncation and chopped off the real mutating verb —
+# turning `compose up -d` (this project's documented container-rotation command, the
+# guard's single highest-value block) into an ALLOW. Fifth occurrence of the same bug
+# class: the check meant "the exec SUBCOMMAND" but matched "the token exec anywhere".
+# Fixed by making the truncation DECISION from value-flag-stripped positionals.
+check BLOCK 'docker compose -p exec -f x.yml up -d'
+check BLOCK 'docker compose --project-name exec --profile a up -d'
+check BLOCK 'docker --context exec compose up -d'
+check BLOCK 'docker -H exec compose up -d'
+check BLOCK 'docker compose up -p exec -d'
+# A decoy value AND a real exec subcommand: the nested payload must still be read as
+# another program's argv (ALLOW), while nested GATED commands still block via the
+# outer family scan.
+check ALLOW 'docker compose -p exec exec app npm run build'
+check BLOCK 'docker compose -p exec exec app rm -rf /data'
+check BLOCK 'docker compose -p exec exec app git push origin main'
+
+echo
 echo "═══ ALLOW guards for the fixes above (must not over-block) ═══"
 check ALLOW 'ssh -i ~/.ssh/id_ed25519 oracle-zt uptime'
 check ALLOW 'ssh -i /home/x/.ssh/id_rsa oracle-zt "docker logs alloy"'

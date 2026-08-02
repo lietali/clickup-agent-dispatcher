@@ -387,8 +387,35 @@ def _docker(tk):
     # family loop scans every bare-token position across the WHOLE command line
     # independently of this function, so `docker exec app rm -rf /var/lib` still
     # blocks via `_rm`.
-    if "exec" in bare:
-        bare = bare[:bare.index("exec") + 2]        # keep 'exec' + container name
+    # Locate "exec" among VALUE-FLAG-STRIPPED positionals, not the naive `bare`
+    # list above. `bare` keeps flag VALUES, so a value-taking flag whose value is
+    # literally "exec" (`docker compose -p exec -f x.yml up -d` — a project named
+    # "exec") tripped the truncation and chopped off the real mutating verb `up`,
+    # turning the guard's single highest-value block (compose up, this project's
+    # documented container-rotation command) into an ALLOW. Fifth occurrence of the
+    # same bug class in this file: a check meant to mean "the exec SUBCOMMAND"
+    # instead matched "the token exec anywhere," including inside a flag's value.
+    # Residual limit, stated rather than implied away: this only strips the flags
+    # listed in VALUE_FLAGS["docker"] (which does cover -p/--project-name/--profile/
+    # --context/-H/-f), so an unlisted value-taking flag with the value "exec"
+    # would still truncate wrongly. Accepted for the same reason round 3 accepted
+    # VALUE_FLAGS being a maintained table for prisma: the alternative is the
+    # lookahead machinery this file's docstring already warns against.
+    verb_positionals = [t.lower() for t in _verb_args(tk, "docker")]
+    if "exec" in verb_positionals:
+        # The DECISION to truncate uses the stripped view (above) so a flag value
+        # named "exec" cannot trigger it. The CUT POSITION still uses `bare`, which
+        # is deliberate but imprecise: with a decoy value AND a real exec subcommand
+        # (`docker compose -p exec exec app ls`), .index finds the decoy and cuts ~2
+        # tokens early. Reachable only by a command carrying both a mutating verb and
+        # `exec` as subcommands (`... -p exec -f x.yml up -d exec app ls`), which
+        # docker itself rejects as malformed — so there is no valid-syntax path to a
+        # missed block. Chose .index over .rindex knowingly: rindex cuts later (the
+        # safe direction for holes) but false-blocks `docker exec app npm run exec`
+        # (an npm script named "exec"), and a false block on real work is the
+        # priority-1 failure mode for this guard, worse than an unreachable hole.
+        cut = bare.index("exec")                    # exact-token, so exec-service
+        bare = bare[:cut + 2]                       # is untouched; keep + container
     is_compose = (tk[0].rsplit("/", 1)[-1] == "docker-compose" or "compose" in bare)
     if is_compose:
         hit = next((v for v in bare if v in COMPOSE_MUTATING), None)
