@@ -49,6 +49,7 @@ import fcntl
 import json
 import os
 import re
+import shlex
 import subprocess
 import sys
 import threading
@@ -115,12 +116,36 @@ ELIGIBLE_TAG = "agent-ready"
 # this task" must be answerable from runs.log.
 # INTERACTIVE sessions are deliberately NOT pinned: the hat launchers and both
 # settings.json files stay model-free so the founder picks per session.
-# Both ids are live on the local gateway (http://127.0.0.1:9000/v1/models).
+# Verify ids against /v1/messages, NOT /v1/models — that endpoint returns an EMPTY
+# list on this gateway (runtime-endpoint accounts skip ListAvailableModels), so it
+# cannot confirm a model exists. Send a real 8-token request instead.
 # Each is env-overridable for a one-off escalation, e.g.
 #   HAT_WORKER_MODEL=claude-opus-5 ./dispatcher-launch.sh ...
 # ask.py imports WORKER_MODEL from here — do NOT duplicate these literals anywhere.
-WORKER_MODEL = os.environ.get("HAT_WORKER_MODEL", "claude-sonnet-5")   # all worker hats
-REVIEW_MODEL = os.environ.get("HAT_REVIEW_MODEL", "claude-opus-5")     # Atlas review lane ONLY
+#
+# [1m] SUFFIX (added 2026-07-31, founder ruling): every id carries the explicit
+# [1m] context-window marker — the 1M-context variant is essential for our task
+# sizes. The gateway strips the suffix client-side (model_resolver.py:131) and
+# ALL FOUR ids below were verified live against http://127.0.0.1:9000/v1/messages
+# on 2026-07-31 (HTTP 200, model echoed back correctly). NOTE the naming trap:
+# the gateway's own valid-id list uses DASHES (claude-sonnet-4-6), not dots —
+# `claude-sonnet-4.6` is NOT a valid id. Keep the dash form.
+#
+# FALLBACK: --fallback-model takes a comma-separated chain and is retried at the
+# start of each turn. It exists because claude-sonnet-5 intermittently returns
+# "temporarily unavailable" / "Stage 2 classifier error" (ClickUp 869e9ahbc),
+# which strands an entire headless run. Sonnet 4.6 is the verified backstop.
+# Only works together with `-p`/--print, which every launch below uses.
+WORKER_MODEL = os.environ.get("HAT_WORKER_MODEL", "claude-sonnet-5[1m]")   # all worker hats
+REVIEW_MODEL = os.environ.get("HAT_REVIEW_MODEL", "claude-opus-5[1m]")     # Atlas review lane ONLY
+
+# Fallback chains, tried left to right when the primary is overloaded/unavailable.
+WORKER_FALLBACK_MODEL = os.environ.get(
+    "HAT_WORKER_FALLBACK_MODEL", "claude-sonnet-4-6[1m]")
+# The review lane degrades Opus -> Opus before dropping to Sonnet, so the quality
+# gate keeps an Opus-class reviewer whenever one is available.
+REVIEW_FALLBACK_MODEL = os.environ.get(
+    "HAT_REVIEW_FALLBACK_MODEL", "claude-opus-4-8[1m],claude-sonnet-4-6[1m]")
 
 # hat launcher name -> tier. atlas (orchestrator) is intentionally NOT dispatchable
 # (it plans/delegates, never implements).
@@ -465,6 +490,22 @@ def build_prompt(task, hat):
     )
 
 
+def _redact_prompt(cmd):
+    """Replace the value following '-p' with a placeholder, for DRY-RUN logging.
+    Finds '-p' by VALUE, not by a hardcoded index — an index (even a currently
+    correct one) drifts silently the moment a flag is inserted ahead of '-p' in the
+    cmd list, which is exactly the kind of drift this redaction exists to prevent."""
+    shown = list(cmd)
+    try:
+        i = shown.index("-p")
+        shown[i + 1] = "<prompt>"
+    except (ValueError, IndexError):
+        # '-p' not found or has no following token: redact everything after the
+        # binary rather than risk leaking a prompt into runs.log by omission.
+        shown = [shown[0], "<args redacted: -p not found>"] if shown else shown
+    return shown
+
+
 def launch_hat(task, hat, timeout_s, live):
     d = resolve_repo_dir(task, hat)   # repo:<tag> override, else hat's default repo
     prompt_file = os.path.join(HATS_DIR, f"{hat}.md")
@@ -475,6 +516,7 @@ def launch_hat(task, hat, timeout_s, live):
     cmd = [
         "claude", "-p", prompt,
         "--model", WORKER_MODEL,          # pinned: every worker hat, both tiers (2026-07-25)
+        "--fallback-model", WORKER_FALLBACK_MODEL,   # survives a flaky primary (869e9ahbc)
         "--append-system-prompt-file", prompt_file,
         "--settings", settings,
         "--permission-mode", "acceptEdits",
@@ -486,10 +528,20 @@ def launch_hat(task, hat, timeout_s, live):
     log_line(f"▶ {hat} ({tier}) model={WORKER_MODEL} task {task['id']} :: {task.get('name','')[:60]}")
 
     if not live:
-        log_line(f"  DRY-RUN — would cd {d} && run: claude -p <prompt> "
-                 f"--model {WORKER_MODEL} "
-                 f"--append-system-prompt-file {prompt_file} --settings {settings} "
-                 f"--permission-mode acceptEdits --disallowedTools {' '.join(disallowed)}")
+        # Derived from the ACTUAL cmd list (prompt redacted) rather than hand-built,
+        # so dry-run cannot drift from what a live run executes. It DID drift once:
+        # --fallback-model was added to cmd but not to the old hand-written string, so
+        # dry-run understated the real invocation — the worst place for a lie, since
+        # pre-flight verification is this flag's entire purpose.
+        #
+        # Redaction finds the token AFTER "-p" rather than hardcoding an index. A
+        # hardcoded index (originally 2, correct today) would silently start leaking
+        # the prompt verbatim into runs.log the moment any flag is inserted before
+        # "-p" in cmd — the exact drift this whole rewrite exists to prevent, just
+        # moved one line down. Falling back to a fixed redaction if "-p" is somehow
+        # absent, so a future cmd shape can't leak the prompt by omission either.
+        shown = _redact_prompt(cmd)
+        log_line(f"  DRY-RUN — would cd {d} && run: {shlex.join(shown)}")
         return "dry-run"
 
     # Live path: move to in-progress FIRST so a crash mid-run doesn't leave it re-pickable.
@@ -615,6 +667,7 @@ def launch_reviewer(task, timeout_s, live):
     cmd = [
         "claude", "-p", prompt,
         "--model", REVIEW_MODEL,   # the ONLY headless lane allowed on Opus (quality gate)
+        "--fallback-model", REVIEW_FALLBACK_MODEL,   # Opus -> Opus -> Sonnet chain
         "--append-system-prompt-file", ATLAS_PROMPT_FILE,
         "--settings", READONLY_SETTINGS,          # reviewer is mechanically read-only
         "--permission-mode", "acceptEdits",
@@ -625,10 +678,10 @@ def launch_reviewer(task, timeout_s, live):
              f"task {task['id']} :: {task.get('name','')[:55]}")
 
     if not live:
-        log_line(f"  DRY-RUN — would run Atlas reviewer (read-only) on {task['id']} in {d} "
-                 f"with: claude -p <prompt> --model {REVIEW_MODEL} "
-                 f"--append-system-prompt-file {ATLAS_PROMPT_FILE} "
-                 f"--settings {READONLY_SETTINGS}")
+        # Same derivation as the worker path — see the comment there.
+        shown = _redact_prompt(cmd)
+        log_line(f"  DRY-RUN — would run Atlas reviewer (read-only) on {task['id']} "
+                 f"in {d} with: {shlex.join(shown)}")
         return "dry-run"
 
     try:
@@ -865,7 +918,8 @@ def main():
     lanes = "to-do" + (" + review-lane(v2)" if args.review_lane else "")
     log_line(f"=== dispatcher start ({mode}) lanes={lanes} interval={args.interval}s "
              f"concurrency={args.concurrency} timeout={args.timeout}s "
-             f"worker-model={WORKER_MODEL} review-model={REVIEW_MODEL} ===")
+             f"worker-model={WORKER_MODEL} (fallback {WORKER_FALLBACK_MODEL}) "
+             f"review-model={REVIEW_MODEL} (fallback {REVIEW_FALLBACK_MODEL}) ===")
     if not args.live:
         log_line("DRY-RUN: no hats will be launched. Pass --live (founder-initiated) to actually dispatch.")
 
