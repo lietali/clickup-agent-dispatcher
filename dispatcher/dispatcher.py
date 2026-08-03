@@ -696,29 +696,68 @@ ATLAS_PROMPT_FILE = os.path.join(HATS_DIR, "atlas.md")
 
 
 def build_review_prompt(task, round_n):
+    # Fetch the task's comment thread so Atlas can read the deliverable evidence
+    # that config/ops tasks post there instead of in a git diff.
+    try:
+        comments = get_comments(task["id"])
+        comment_block = ""
+        if comments:
+            lines = []
+            for c in sorted(comments, key=lambda x: int(x.get("date") or 0)):
+                body = (c.get("comment_text") or c.get("text_content") or "").strip()
+                if body:
+                    author = c.get("user", {}).get("username", "?")
+                    lines.append(f"[{author}]: {body[:2000]}")
+            if lines:
+                comment_block = "\n\nTask comment thread (deliverable evidence for ops/config tasks lives here):\n" + "\n---\n".join(lines[-20:])
+    except Exception:
+        comment_block = "\n\n(Comment thread unavailable — do NOT fail a task for absent evidence you cannot read; use INCONCLUSIVE instead.)"
+
     return (
         "You are ATLAS, reviewing another hat's FINISHED work on ONE ClickUp task. "
-        "You are READ-ONLY: inspect the git branch/PR diff and the task's Acceptance "
-        "Criteria line-by-line. You may read code, run read-only git (diff/log/show), "
-        "and read-only tools. Do NOT edit, commit, push, or change any ClickUp status "
-        "yourself — the dispatcher records your verdict.\n\n"
+        "You are READ-ONLY: you may inspect the git branch/PR diff, run read-only git "
+        "(diff/log/show), and use read-only tools. Do NOT edit, commit, push, or change "
+        "any ClickUp status yourself — the dispatcher records your verdict.\n\n"
         f"This is auto-review round {round_n} of {MAX_REVIEW_ROUNDS}.\n"
         f"ClickUp task: {task['id']}\nTitle: {task.get('name','')}\n\n"
         f"Acceptance Criteria / description:\n{task.get('description','(none)')}\n\n"
-        "Verify each AC against the actual diff. Then end your reply with EXACTLY one "
-        "machine-readable verdict line, nothing after it:\n"
+        "STEP 1 — CLASSIFY THE DELIVERABLE. Before judging any AC:\n"
+        "  a) Determine whether the task requires a CODE CHANGE (there must be a git diff/PR) "
+        "or a CONFIG/OPS CONFIRMATION (the deliverable is host/provider actions confirmed in "
+        "the comment thread — no code diff expected or required).\n"
+        "  b) State which git ref/commit/branch you are reviewing. A review that cannot name "
+        "its ref cannot be trusted — if you cannot identify the ref, report that explicitly.\n"
+        "  c) Verify that ref is actually the one the task's work landed on "
+        "(not an unmerged branch, not a different PR). A wrong ref is a blocking defect.\n\n"
+        "STEP 2 — VERIFY EACH AC. Apply these rules:\n"
+        "  • For CODE tasks: verify each AC against the actual diff.\n"
+        "  • For CONFIG/OPS tasks: the written evidence in the comment thread IS the "
+        "deliverable. An empty or absent git diff is NOT a defect. Do not fail a "
+        "config-only task solely because there is no diff/commit/branch.\n"
+        "  • A FAIL whose sole stated reason is 'no diff/commit/branch exists' is "
+        "INVALID for a config-only task — use PASS or INCONCLUSIVE instead.\n"
+        "  • If you cannot read a required piece of evidence (e.g. comment thread "
+        "unavailable, ssh denied, tool permission error), you MUST NOT fail for its "
+        "absence. Use INCONCLUSIVE and name exactly what you could not check.\n\n"
+        "STEP 3 — VERDICT. End your reply with EXACTLY one machine-readable verdict "
+        "line, nothing after it:\n"
         "  VERDICT: PASS   (every AC met, work is correct)\n"
-        "  VERDICT: FAIL — <one-line defect summary>   (any AC unmet)\n"
-        "If FAIL, above that line give the owning hat a short, specific fix list."
+        "  VERDICT: FAIL — <one-line defect summary>   (a real AC is unmet or work is wrong)\n"
+        "  VERDICT: INCONCLUSIVE — <what could not be checked>   (needed evidence unreadable)\n"
+        "INCONCLUSIVE does NOT count toward the review-round cap. The dispatcher routes "
+        "it to the founder for manual review. Use it for genuine capability gaps only — "
+        "not as a way to avoid a hard call when the evidence is present and readable.\n"
+        "If FAIL, above the verdict line give the owning hat a short, specific fix list."
+        f"{comment_block}"
     )
 
 
 def parse_verdict(text):
-    """Return ('PASS'|'FAIL'|None, detail). Reads the LAST VERDICT: line."""
+    """Return ('PASS'|'FAIL'|'INCONCLUSIVE'|None, detail). Reads the LAST VERDICT: line."""
     verdict, detail = None, ""
     for line in (text or "").splitlines():
         s = line.strip()
-        m = re.match(r"VERDICT:\s*(PASS|FAIL)\b[ \t—:-]*(.*)", s, re.I)
+        m = re.match(r"VERDICT:\s*(PASS|FAIL|INCONCLUSIVE)\b[ \t—:-]*(.*)", s, re.I)
         if m:
             verdict = m.group(1).upper()
             detail = m.group(2).strip()
@@ -791,6 +830,22 @@ def launch_reviewer(task, timeout_s, live):
             set_status(task["id"], FINAL_REVIEW_STATUS)   # NEVER 'complete' — founder approves
             log_line(f"  ✓ Atlas PASS → {FINAL_REVIEW_STATUS} (task {task['id']})")
             return "pass"
+        if verdict == "INCONCLUSIVE":
+            # INCONCLUSIVE means Atlas could not read a required piece of evidence
+            # (e.g. ssh denied, tool permission error, comment thread unavailable).
+            # It does NOT count toward MAX_REVIEW_ROUNDS and does NOT park the task.
+            # Route to the founder for manual review instead.
+            add_comment(task["id"],
+                        f"🔎 Atlas auto-review round {round_n}: INCONCLUSIVE — {detail or 'see notes'}. "
+                        f"Routing to founder for manual review (not counted toward round cap). "
+                        f"[{ROUND_MARKER}:{round_n}]\n\n{tail}", hat_name="atlas")
+            add_tag(task["id"], FOUNDER_TAG)
+            add_mention(task["id"],
+                        f"Atlas could not complete review of '{task.get('name','')[:60]}' "
+                        f"(INCONCLUSIVE: {detail or 'see notes'}). Please review manually — "
+                        "this does NOT count toward the auto-review cap.")
+            log_line(f"  ⚠ Atlas INCONCLUSIVE round {round_n} → founder (task {task['id']})")
+            return "inconclusive"
         # FAIL (or unparseable verdict → treat as FAIL, safer than passing)
         if round_n >= MAX_REVIEW_ROUNDS:
             # Marker comment (plain) — carries ROUND/PARK markers parsed from comment_text.
