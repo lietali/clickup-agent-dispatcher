@@ -281,6 +281,27 @@ UNPARK_MARKER = "DISPATCHER-V2-UNPARKED"      # supersedes a park (see is_parked
                                               # does not occur inside
                                               # "[DISPATCHER-V2-UNPARKED]", so the two
                                               # bracketed tokens cannot be confused.
+INCONCLUSIVE_MARKER = "DISPATCHER-V2-INCONCLUSIVE"  # e.g. "[DISPATCHER-V2-INCONCLUSIVE:1]"
+                                              # Written instead of ROUND_MARKER on an
+                                              # INCONCLUSIVE verdict so get_review_round()
+                                              # (which only scans ROUND_MARKER) does NOT
+                                              # count it toward MAX_REVIEW_ROUNDS. A loop
+                                              # guard can detect repeat INCONCLUSIVEs via
+                                              # this marker independently.
+                                              # INCONCLUSIVE ALSO PARKS (bracketed
+                                              # PARK_MARKER written in the SAME comment,
+                                              # see launch_reviewer). Without that, the
+                                              # task stayed in 'review'+agent-ready with
+                                              # no park marker, so scan_review_lane's
+                                              # is_parked() kept returning False and the
+                                              # SAME task was re-selected every 120s poll
+                                              # forever — an unbounded loop that re-ran an
+                                              # Opus reviewer and re-fired the founder
+                                              # mention on every cycle, all night. Parking
+                                              # stops the re-pick while staying revivable
+                                              # via --unpark, and keeps the round cap
+                                              # untouched because get_review_round() still
+                                              # only scans ROUND_MARKER, never PARK_MARKER.
 FOUNDER_TAG = "founder"                       # ClickUp tag added on park so the founder
                                               # can filter parked-needs-intervention tasks
 
@@ -474,12 +495,72 @@ def default_branch(repo):
     return "main"
 
 
+def bootstrap_node_modules(repo_dir, wt):
+    """Symlink the live repo's node_modules into a fresh worktree (defect: three
+    consecutive 30-min TIMEOUTs — runs.log 869edj5ew@06:12/07:53, 869edmp09@08:25 — that
+    all resolved to the same root cause).
+
+    isolated_worktree() checks out ONLY tracked files from origin/<default>. node_modules
+    is gitignored/untracked in every JS repo here, so a fresh worktree has package.json
+    but NO installed dependencies at all (proven with a probe worktree: package.json
+    present, node_modules absent). A hat that then runs `npx jest`, `npm run typecheck`,
+    or `next build` has no network-free way to resolve deps and hangs until the 1800s
+    per-run timeout kills it, producing nothing. Quinn's own tasks (scepteriq-deploy, no
+    npm) never hit this, which is why it looked hat-specific rather than worktree-wide.
+
+    Fix: symlink node_modules wholesale rather than `npm ci`/`npm install` — a cold
+    install is far too slow to fit inside the run budget, and `next build` is known to
+    hang OFFLINE in this container, so any network-touching bootstrap is a dead end
+    regardless of budget. Reusing the live repo's already-installed tree is instant and
+    offline-safe, and it carries the generated Prisma client at node_modules/.prisma for
+    free (that directory is itself generated, not installed, so npm ci wouldn't even
+    reproduce it without an extra `prisma generate` step).
+
+    Guards:
+      * Not a JS project (no package.json) or deps never installed (no node_modules in
+        repo_dir) -> return silently. Covers scepteriq-deploy/clickup-setup (no npm at
+        all) and any JS repo mid-setup.
+      * dst already exists (os.path.lexists — true for a symlink even if its target is
+        gone) -> return without touching it, rather than risk clobbering something.
+
+    Teardown safety (the constraint that shaped this as a SYMLINK, not a copy): the live
+    repo's node_modules must survive `isolated_worktree`'s cleanup no matter how the
+    worktree is destroyed. Verified empirically, not assumed:
+      * `git worktree remove --force <wt>` deletes the worktree's own directory tree but
+        does NOT follow a symlink inside it into the target — confirmed by building a
+        throwaway git repo with a real node_modules/, adding a worktree, symlinking
+        node_modules into it, running `git worktree remove --force`, and checking the
+        source node_modules content was untouched afterward.
+      * `rm -rf <dir>` (used by reap_stale_worktrees for leaked worktrees after a crash)
+        also does not dereference a directory symlink it encounters while removing a
+        tree — `rm`/`shutil.rmtree` both unlink the symlink itself, never the pointee.
+        Confirmed the same way with a plain rm -rf and, separately, shutil.rmtree.
+    Both checks passed with the real target directory and its file intact afterward."""
+    src = os.path.join(repo_dir, "node_modules")
+    pkg = os.path.join(repo_dir, "package.json")
+    if not os.path.isfile(pkg) or not os.path.isdir(src):
+        return   # not a JS project, or deps were never installed — nothing to bootstrap
+    dst = os.path.join(wt, "node_modules")
+    if os.path.lexists(dst):
+        return   # already present (shouldn't happen for a fresh worktree) — don't clobber
+    try:
+        os.symlink(src, dst)
+        log_line(f"  🔗 symlinked node_modules into worktree (offline deps + .prisma)")
+    except OSError as e:
+        log_line(f"  ⚠️ could not symlink node_modules into worktree ({e}) — "
+                 "hat will run with no installed deps")
+
+
 @contextlib.contextmanager
 def isolated_worktree(repo_dir, task_id):
     """Yield a throwaway git worktree off repo_dir's default branch, so a hat NEVER runs
     in the shared live checkout (defect #7). Fresh from origin/<default>. Removed on exit
     (branch too — the hat pushes its OWN named branch, which survives). If repo_dir isn't
-    a git repo (e.g. DATA_ROOT fallback), yield it unchanged — nothing to isolate."""
+    a git repo (e.g. DATA_ROOT fallback), yield it unchanged — nothing to isolate.
+
+    Also bootstraps node_modules (see bootstrap_node_modules) before yielding, so a JS
+    hat's worktree can actually run its test/typecheck/build tooling instead of hanging
+    to the per-run timeout with no dependencies resolvable."""
     if _git(repo_dir, "rev-parse", "--is-inside-work-tree", check=False).returncode != 0:
         yield repo_dir
         return
@@ -490,11 +571,14 @@ def isolated_worktree(repo_dir, task_id):
     tmp_branch = f"wt/{task_id}-{uuid.uuid4().hex[:6]}"
     _git(repo_dir, "worktree", "add", "--detach", wt, f"origin/{base}")
     log_line(f"  🌳 isolated worktree {os.path.basename(wt)} @ origin/{base}")
+    bootstrap_node_modules(repo_dir, wt)
     try:
         yield wt
     finally:
         # Force-remove the worktree; prune any stale admin entry. The hat's pushed branch
-        # lives on origin and is untouched by this.
+        # lives on origin and is untouched by this. The node_modules symlink added above
+        # is removed as part of the worktree tree WITHOUT touching its target — see
+        # bootstrap_node_modules' teardown-safety note; verified empirically, not assumed.
         _git(repo_dir, "worktree", "remove", "--force", wt, check=False)
         _git(repo_dir, "worktree", "prune", check=False)
         with contextlib.suppress(Exception):
@@ -696,29 +780,68 @@ ATLAS_PROMPT_FILE = os.path.join(HATS_DIR, "atlas.md")
 
 
 def build_review_prompt(task, round_n):
+    # Fetch the task's comment thread so Atlas can read the deliverable evidence
+    # that config/ops tasks post there instead of in a git diff.
+    try:
+        comments = get_comments(task["id"])
+        comment_block = ""
+        if comments:
+            lines = []
+            for c in sorted(comments, key=lambda x: int(x.get("date") or 0)):
+                body = (c.get("comment_text") or c.get("text_content") or "").strip()
+                if body:
+                    author = c.get("user", {}).get("username", "?")
+                    lines.append(f"[{author}]: {body[:2000]}")
+            if lines:
+                comment_block = "\n\nTask comment thread (deliverable evidence for ops/config tasks lives here):\n" + "\n---\n".join(lines[-20:])
+    except Exception:
+        comment_block = "\n\n(Comment thread unavailable — do NOT fail a task for absent evidence you cannot read; use INCONCLUSIVE instead.)"
+
     return (
         "You are ATLAS, reviewing another hat's FINISHED work on ONE ClickUp task. "
-        "You are READ-ONLY: inspect the git branch/PR diff and the task's Acceptance "
-        "Criteria line-by-line. You may read code, run read-only git (diff/log/show), "
-        "and read-only tools. Do NOT edit, commit, push, or change any ClickUp status "
-        "yourself — the dispatcher records your verdict.\n\n"
+        "You are READ-ONLY: you may inspect the git branch/PR diff, run read-only git "
+        "(diff/log/show), and use read-only tools. Do NOT edit, commit, push, or change "
+        "any ClickUp status yourself — the dispatcher records your verdict.\n\n"
         f"This is auto-review round {round_n} of {MAX_REVIEW_ROUNDS}.\n"
         f"ClickUp task: {task['id']}\nTitle: {task.get('name','')}\n\n"
         f"Acceptance Criteria / description:\n{task.get('description','(none)')}\n\n"
-        "Verify each AC against the actual diff. Then end your reply with EXACTLY one "
-        "machine-readable verdict line, nothing after it:\n"
+        "STEP 1 — CLASSIFY THE DELIVERABLE. Before judging any AC:\n"
+        "  a) Determine whether the task requires a CODE CHANGE (there must be a git diff/PR) "
+        "or a CONFIG/OPS CONFIRMATION (the deliverable is host/provider actions confirmed in "
+        "the comment thread — no code diff expected or required).\n"
+        "  b) State which git ref/commit/branch you are reviewing. A review that cannot name "
+        "its ref cannot be trusted — if you cannot identify the ref, report that explicitly.\n"
+        "  c) Verify that ref is actually the one the task's work landed on "
+        "(not an unmerged branch, not a different PR). A wrong ref is a blocking defect.\n\n"
+        "STEP 2 — VERIFY EACH AC. Apply these rules:\n"
+        "  • For CODE tasks: verify each AC against the actual diff.\n"
+        "  • For CONFIG/OPS tasks: the written evidence in the comment thread IS the "
+        "deliverable. An empty or absent git diff is NOT a defect. Do not fail a "
+        "config-only task solely because there is no diff/commit/branch.\n"
+        "  • A FAIL whose sole stated reason is 'no diff/commit/branch exists' is "
+        "INVALID for a config-only task — use PASS or INCONCLUSIVE instead.\n"
+        "  • If you cannot read a required piece of evidence (e.g. comment thread "
+        "unavailable, ssh denied, tool permission error), you MUST NOT fail for its "
+        "absence. Use INCONCLUSIVE and name exactly what you could not check.\n\n"
+        "STEP 3 — VERDICT. End your reply with EXACTLY one machine-readable verdict "
+        "line, nothing after it:\n"
         "  VERDICT: PASS   (every AC met, work is correct)\n"
-        "  VERDICT: FAIL — <one-line defect summary>   (any AC unmet)\n"
-        "If FAIL, above that line give the owning hat a short, specific fix list."
+        "  VERDICT: FAIL — <one-line defect summary>   (a real AC is unmet or work is wrong)\n"
+        "  VERDICT: INCONCLUSIVE — <what could not be checked>   (needed evidence unreadable)\n"
+        "INCONCLUSIVE does NOT count toward the review-round cap. The dispatcher routes "
+        "it to the founder for manual review. Use it for genuine capability gaps only — "
+        "not as a way to avoid a hard call when the evidence is present and readable.\n"
+        "If FAIL, above the verdict line give the owning hat a short, specific fix list."
+        f"{comment_block}"
     )
 
 
 def parse_verdict(text):
-    """Return ('PASS'|'FAIL'|None, detail). Reads the LAST VERDICT: line."""
+    """Return ('PASS'|'FAIL'|'INCONCLUSIVE'|None, detail). Reads the LAST VERDICT: line."""
     verdict, detail = None, ""
     for line in (text or "").splitlines():
         s = line.strip()
-        m = re.match(r"VERDICT:\s*(PASS|FAIL)\b[ \t—:-]*(.*)", s, re.I)
+        m = re.match(r"VERDICT:\s*(PASS|FAIL|INCONCLUSIVE)\b[ \t—:-]*(.*)", s, re.I)
         if m:
             verdict = m.group(1).upper()
             detail = m.group(2).strip()
@@ -791,6 +914,40 @@ def launch_reviewer(task, timeout_s, live):
             set_status(task["id"], FINAL_REVIEW_STATUS)   # NEVER 'complete' — founder approves
             log_line(f"  ✓ Atlas PASS → {FINAL_REVIEW_STATUS} (task {task['id']})")
             return "pass"
+        if verdict == "INCONCLUSIVE":
+            # INCONCLUSIVE means Atlas could not read a required piece of evidence
+            # (e.g. ssh denied, tool permission error, comment thread unavailable).
+            # It does NOT count toward MAX_REVIEW_ROUNDS but it DOES park the task.
+            # Route to the founder for manual review instead.
+            # NOTE: uses INCONCLUSIVE_MARKER, NOT ROUND_MARKER — get_review_round()
+            # only scans ROUND_MARKER, so this attempt is invisible to the round cap.
+            #
+            # ALSO emits the bracketed PARK_MARKER in this SAME comment. Without it the
+            # task stayed in 'review'+agent-ready with no park marker at all: is_parked()
+            # only matches the bracketed [DISPATCHER-V2-PARKED] token and
+            # get_review_round() only scans ROUND_MARKER, so nothing about an
+            # INCONCLUSIVE verdict ever made the task stop being eligible. Every 120s
+            # poll, scan_review_lane() re-selected the exact same task, re-launched an
+            # Atlas reviewer on Opus, and re-fired the founder mention — an unbounded
+            # loop that burned Opus spend and spammed email all night, with no
+            # RESULT/verdict ever changing. Parking (without touching ROUND_MARKER)
+            # gets both properties at once: skipped by the review lane going forward,
+            # but still revivable any time via --unpark, and still not counted toward
+            # MAX_REVIEW_ROUNDS. Deliberately does NOT include UNPARK_MARKER here —
+            # is_parked() runs the unpark check SECOND within one comment, so it would
+            # win and this comment would fail to park the task at all.
+            add_comment(task["id"],
+                        f"🔎 Atlas auto-review round {round_n}: INCONCLUSIVE — {detail or 'see notes'}. "
+                        f"PARKING (not counted toward round cap) so this is not re-picked every poll — "
+                        f"revive with --unpark once the blocker is resolved. @founder please review manually. "
+                        f"[{INCONCLUSIVE_MARKER}:{round_n}] [{PARK_MARKER}]\n\n{tail}", hat_name="atlas")
+            add_tag(task["id"], FOUNDER_TAG)
+            add_mention(task["id"],
+                        f"Atlas could not complete review of '{task.get('name','')[:60]}' "
+                        f"(INCONCLUSIVE: {detail or 'see notes'}). Parked — does NOT count toward "
+                        "the auto-review cap. Please review manually and --unpark when resolved.")
+            log_line(f"  ⚠ Atlas INCONCLUSIVE round {round_n} — PARKED (not cap) → founder (task {task['id']})")
+            return "inconclusive"
         # FAIL (or unparseable verdict → treat as FAIL, safer than passing)
         if round_n >= MAX_REVIEW_ROUNDS:
             # Marker comment (plain) — carries ROUND/PARK markers parsed from comment_text.
