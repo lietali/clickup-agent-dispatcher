@@ -281,6 +281,13 @@ UNPARK_MARKER = "DISPATCHER-V2-UNPARKED"      # supersedes a park (see is_parked
                                               # does not occur inside
                                               # "[DISPATCHER-V2-UNPARKED]", so the two
                                               # bracketed tokens cannot be confused.
+INCONCLUSIVE_MARKER = "DISPATCHER-V2-INCONCLUSIVE"  # e.g. "[DISPATCHER-V2-INCONCLUSIVE:1]"
+                                              # Written instead of ROUND_MARKER on an
+                                              # INCONCLUSIVE verdict so get_review_round()
+                                              # (which only scans ROUND_MARKER) does NOT
+                                              # count it toward MAX_REVIEW_ROUNDS. A loop
+                                              # guard can detect repeat INCONCLUSIVEs via
+                                              # this marker independently.
 FOUNDER_TAG = "founder"                       # ClickUp tag added on park so the founder
                                               # can filter parked-needs-intervention tasks
 
@@ -835,10 +842,12 @@ def launch_reviewer(task, timeout_s, live):
             # (e.g. ssh denied, tool permission error, comment thread unavailable).
             # It does NOT count toward MAX_REVIEW_ROUNDS and does NOT park the task.
             # Route to the founder for manual review instead.
+            # NOTE: uses INCONCLUSIVE_MARKER, NOT ROUND_MARKER — get_review_round()
+            # only scans ROUND_MARKER, so this attempt is invisible to the round cap.
             add_comment(task["id"],
                         f"🔎 Atlas auto-review round {round_n}: INCONCLUSIVE — {detail or 'see notes'}. "
                         f"Routing to founder for manual review (not counted toward round cap). "
-                        f"[{ROUND_MARKER}:{round_n}]\n\n{tail}", hat_name="atlas")
+                        f"[{INCONCLUSIVE_MARKER}:{round_n}]\n\n{tail}", hat_name="atlas")
             add_tag(task["id"], FOUNDER_TAG)
             add_mention(task["id"],
                         f"Atlas could not complete review of '{task.get('name','')[:60]}' "
