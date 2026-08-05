@@ -663,6 +663,64 @@ def _redact_prompt(cmd):
     return shown
 
 
+# ---------------------------------------------------------------------------
+# Secret-shape redaction for hat stdout/stderr before posting to ClickUp (869ecv66c)
+# ---------------------------------------------------------------------------
+# Patterns ordered most-specific-first. Each tuple: (compiled regex, replacement).
+# The replacement preserves enough of the prefix for debugging ("which key leaked?")
+# while stripping the secret material. All patterns are case-insensitive where the
+# prefix can appear in either case (env var values, log lines, error messages).
+_SECRET_PATTERNS = [
+    # Anthropic API keys: sk-ant-api03-...
+    (re.compile(r'\bsk-ant-api\w{2}-[A-Za-z0-9_\-]{20,}\b'), 'sk-ant-***REDACTED***'),
+    # Generic OpenAI-style keys: sk-... (at least 20 chars after prefix)
+    (re.compile(r'\bsk-[A-Za-z0-9_\-]{20,}\b'), 'sk-***REDACTED***'),
+    # ClickUp tokens: pk_...
+    (re.compile(r'\bpk_\d+_[A-Za-z0-9]{20,}\b'), 'pk_***REDACTED***'),
+    # Clerk keys: sk_live_/pk_live_/sk_test_/pk_test_ (longer than ClickUp pk_)
+    (re.compile(r'\b[sp]k_(live|test)_[A-Za-z0-9]{20,}\b'), '***_\\1_REDACTED***'),
+    # GitHub tokens: ghp_, gho_, ghs_, ghr_, github_pat_
+    (re.compile(r'\b(ghp|gho|ghs|ghr)_[A-Za-z0-9_]{20,}\b'), '\\1_***REDACTED***'),
+    (re.compile(r'\bgithub_pat_[A-Za-z0-9_]{20,}\b'), 'github_pat_***REDACTED***'),
+    # Google API keys: AIza... or AQ....
+    (re.compile(r'\bAIza[A-Za-z0-9_\-]{30,}\b'), 'AIza***REDACTED***'),
+    (re.compile(r'\bAQ\.[A-Za-z0-9_\-]{20,}\b'), 'AQ.***REDACTED***'),
+    # Neon/Postgres connection strings with embedded password
+    (re.compile(r'(postgres(?:ql)?://[^:]+:)[^@]+(@)'), '\\1***REDACTED***\\2'),
+    # Twilio auth tokens (32-char hex after account SID context)
+    (re.compile(r'\b([0-9a-f]{32})\b(?=.*(?:twilio|TWILIO))', re.IGNORECASE), '***REDACTED-HEX32***'),
+    # Webhook secrets: whsec_...
+    (re.compile(r'\bwhsec_[A-Za-z0-9+/=_\-]{20,}\b'), 'whsec_***REDACTED***'),
+    # Polar/Stripe-style keys: polsec_/pol_/sk_live_
+    (re.compile(r'\b(polsec|pol)_[A-Za-z0-9_\-]{20,}\b'), '\\1_***REDACTED***'),
+    # Sentry DSN with embedded key (the path segment after the @host/)
+    (re.compile(r'(https://[a-f0-9]+@[^/]+\.ingest\.[^/]+/)(\d+)'), '\\1***'),
+    # Cloudflare tunnel tokens (eyJ... base64 JWT, 100+ chars)
+    (re.compile(r'\beyJ[A-Za-z0-9_\-]{100,}\b'), 'eyJ***REDACTED-JWT***'),
+    # Generic bearer token in Authorization headers (40+ chars)
+    (re.compile(r'(Authorization:\s*Bearer\s+)\S{40,}', re.IGNORECASE), '\\1***REDACTED***'),
+    # Deepgram keys (64-char hex)
+    (re.compile(r'\b[0-9a-f]{64}\b'), '***REDACTED-HEX64***'),
+]
+
+
+def _redact_secrets(text):
+    """Strip known secret shapes from text before posting to ClickUp.
+
+    Defence in depth: hats SHOULD NOT print secrets, but a leaked env dump,
+    error traceback, or curl -v can expose them. This catches the known shapes
+    so they never reach the ClickUp comment thread (which is visible to all
+    workspace members and persists indefinitely).
+
+    Returns (redacted_text, count_of_redactions).
+    """
+    count = 0
+    for pattern, replacement in _SECRET_PATTERNS:
+        text, n = pattern.subn(replacement, text)
+        count += n
+    return text, count
+
+
 def launch_hat(task, hat, timeout_s, live):
     d = resolve_repo_dir(task, hat)   # repo:<tag> override, else hat's default repo
     prompt_file = os.path.join(HATS_DIR, f"{hat}.md")
@@ -730,6 +788,10 @@ def launch_hat(task, hat, timeout_s, live):
         if err and (proc.returncode != 0 or result not in ("DONE", "NOOP")):
             report += (f"\n\n--- stderr (last 1500 chars; stdout was {len(full)} "
                        f"chars, RESULT={result or 'MISSING'}) ---\n{err[-1500:]}")
+        # Redact secret shapes before posting to ClickUp (869ecv66c).
+        report, redact_count = _redact_secrets(report)
+        if redact_count:
+            log_line(f"  ⚠ redacted {redact_count} secret-shaped token(s) from {hat} output")
         add_comment(task["id"], report, hat_name=hat)
         if proc.returncode != 0:
             result = "BLOCKED"
@@ -907,6 +969,8 @@ def launch_reviewer(task, timeout_s, live):
         if rerr and (proc.returncode != 0 or verdict != "PASS"):
             tail += (f"\n\n--- stderr (last 1500 chars; stdout was {len(out)} chars, "
                      f"verdict={verdict or 'UNPARSEABLE'}) ---\n{rerr[-1500:]}")
+        # Redact secret shapes from Atlas review output too (869ecv66c).
+        tail, _rc = _redact_secrets(tail)
         if verdict == "PASS":
             add_comment(task["id"],
                         f"🔎 Atlas auto-review round {round_n}: PASS → final review. "
