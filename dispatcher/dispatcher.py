@@ -560,7 +560,11 @@ def isolated_worktree(repo_dir, task_id):
 
     Also bootstraps node_modules (see bootstrap_node_modules) before yielding, so a JS
     hat's worktree can actually run its test/typecheck/build tooling instead of hanging
-    to the per-run timeout with no dependencies resolvable."""
+    to the per-run timeout with no dependencies resolvable.
+
+    RESCUE (869e9pg23): before reaping, if the worktree has uncommitted changes or local
+    commits not on origin, commit them to a rescue branch and push. This preserves the
+    hat's artifact even when it BLOCKs before pushing its own branch."""
     if _git(repo_dir, "rev-parse", "--is-inside-work-tree", check=False).returncode != 0:
         yield repo_dir
         return
@@ -575,6 +579,8 @@ def isolated_worktree(repo_dir, task_id):
     try:
         yield wt
     finally:
+        # RESCUE: save uncommitted/unpushed work before reaping (869e9pg23).
+        _rescue_worktree(repo_dir, wt, task_id)
         # Force-remove the worktree; prune any stale admin entry. The hat's pushed branch
         # lives on origin and is untouched by this. The node_modules symlink added above
         # is removed as part of the worktree tree WITHOUT touching its target — see
@@ -583,6 +589,51 @@ def isolated_worktree(repo_dir, task_id):
         _git(repo_dir, "worktree", "prune", check=False)
         with contextlib.suppress(Exception):
             _git(repo_dir, "branch", "-D", tmp_branch, check=False)
+
+
+def _rescue_worktree(repo_dir, wt, task_id):
+    """If the worktree has uncommitted changes or local commits not on any remote branch,
+    commit everything to a rescue branch and push it to origin. This runs in the finally
+    block of isolated_worktree, so it must be exception-safe (never raise)."""
+    try:
+        # Check for uncommitted changes (staged or unstaged, excluding untracked)
+        status = _git(wt, "status", "--porcelain", check=False)
+        has_changes = bool(status.stdout.strip()) if status.returncode == 0 else False
+
+        # Check for local commits not on origin (detached HEAD case)
+        head_sha = _git(wt, "rev-parse", "HEAD", check=False).stdout.strip()
+        base = default_branch(repo_dir)
+        # Is HEAD ahead of origin/base?
+        merge_base = _git(wt, "merge-base", "--is-ancestor", f"origin/{base}", "HEAD", check=False)
+        has_local_commits = merge_base.returncode == 0 and head_sha != _git(
+            wt, "rev-parse", f"origin/{base}", check=False).stdout.strip()
+
+        if not has_changes and not has_local_commits:
+            return  # Nothing to rescue
+
+        rescue_branch = f"rescue/{task_id}-{uuid.uuid4().hex[:6]}"
+
+        # Create rescue branch at current HEAD
+        _git(wt, "checkout", "-b", rescue_branch, check=False)
+
+        if has_changes:
+            # Stage everything and commit
+            _git(wt, "add", "-A", check=False)
+            _git(wt, "-c", "user.name=Quinn (dispatcher)", "-c", "user.email=noreply@scepteriq.com",
+                 "commit", "-m", f"rescue: uncommitted work from task {task_id}\n\n"
+                 "This commit was auto-created by the dispatcher to preserve work\n"
+                 "from a hat run that did not push its own branch (BLOCKED/timeout/crash).\n"
+                 "Review and cherry-pick or discard.", "--allow-empty", check=False)
+
+        # Push rescue branch to origin
+        push_result = _git(wt, "push", "-u", "origin", rescue_branch, check=False)
+        if push_result.returncode == 0:
+            log_line(f"  🆘 rescued unpushed work → origin/{rescue_branch}")
+        else:
+            log_line(f"  ⚠ rescue push failed (exit {push_result.returncode}): {push_result.stderr[:200]}")
+    except Exception as e:
+        # Never let rescue failure prevent worktree cleanup
+        log_line(f"  ⚠ rescue failed with exception: {e}")
 
 
 def reap_stale_worktrees():
