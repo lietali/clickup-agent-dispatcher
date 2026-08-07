@@ -374,7 +374,15 @@ def unpark_tasks(task_ids, live):
             log_line(f"  · task {tid} is not parked — nothing to do")
             continue
         if not live:
-            log_line(f"  DRY-RUN — would write [{UNPARK_MARKER}] comment to task {tid}")
+            # LOUD no-op (2026-08-07). `--unpark` is a hand-typed, one-shot admin action,
+            # and dry-run is the CLI default — so the old "would write ..." line read as
+            # success and the task silently stayed parked (i.e. invisible to the review
+            # lane, waiting on a founder who believed they had already cleared it).
+            # Verified in runs.log 2026-08-07: 11:37:46 printed the dry-run line for
+            # 869ect8z4; only the re-run at 11:40:37 with --live actually cleared it.
+            log_line(f"  ⚠️ NOTHING DONE — task {tid} is STILL PARKED. `--unpark` without "
+                     f"`--live` changes nothing (dry-run is the default). Re-run: "
+                     f"dispatcher.py --unpark {tid} --live")
             continue
         # This comment must not itself re-park the task. is_parked checks the unpark
         # token AFTER the park token within a single comment, so the unpark wins even
@@ -668,19 +676,55 @@ def build_prompt(task, hat):
     tier = "HIGH-RISK" if hat in HIGH_RISK else "LOW-RISK"
     stop_rule = (
         "You are a HIGH-RISK hat. Do the work but STOP at a reviewable artifact: a "
-        "git BRANCH + PR, or a task comment containing the diff. You are mechanically "
-        "blocked from pushing to main/master, prod deploy, prisma migrate deploy, "
-        "reading prod.env*, force-push, and reset --hard — do not attempt them."
+        "git BRANCH + PR, or a task comment containing the diff. You MUST NOT push to "
+        "main/master, trigger a prod deploy (including `gh workflow run`), run "
+        "`prisma migrate deploy`, read prod.env*, force-push, or reset --hard.\n"
+        "Treat that as a HARD RULE you are trusted to keep, NOT as a wall that will stop "
+        "you. Earlier versions of this prompt claimed you were 'mechanically blocked'; "
+        "that was FALSE (a two-command bypass via a shell script was proven in review, "
+        "and it cannot be closed while you can write files and run them). The sandbox is "
+        "a speed bump against accident. On scepterIQ and ws-bridge a push to main IS the "
+        "production deploy and it migrates the production database with no backup, so "
+        "your restraint is the actual control. If you believe a task requires one of "
+        "these ops, STOP and report BLOCKED instead."
         if hat in HIGH_RISK else
         "You are a LOW-RISK hat. Do the work, commit, and push a BRANCH (never main); "
-        "open a PR. Never push to main/master directly."
+        "open a PR. Never push to main/master directly, and never trigger a deploy."
     )
+
+    # ROOT-CAUSE FIX (869efg7vx): the prompt used to carry ONLY title+description, so a
+    # hat dispatched for a FIX round could not see the Atlas review findings — those live
+    # in the task's COMMENT thread. Every fix round therefore re-ran the original work
+    # blind, failed the same AC, hit MAX_REVIEW_ROUNDS, parked, and escalated to the
+    # founder. That single omission is the main source of the to-fix/escalation flood
+    # (47 routed to 'to fix' vs 24 reaching 'final review' as of 2026-08-07). Mirrors
+    # build_review_prompt's comment fetch, including its fail-soft behaviour.
+    try:
+        comments = get_comments(task["id"])
+        lines = []
+        for c in sorted(comments, key=lambda x: int(x.get("date") or 0)):
+            body = (c.get("comment_text") or c.get("text_content") or "").strip()
+            if body:
+                author = c.get("user", {}).get("username", "?")
+                lines.append(f"[{author}]: {body[:2000]}")
+        comment_block = (
+            "\n\nTASK COMMENT THREAD (newest last) — READ THIS BEFORE STARTING.\n"
+            "If this task was sent back to you as 'to fix', the reviewer's defect list is "
+            "in here. Address THOSE defects specifically; do not restart the task from "
+            "scratch and do not re-litigate a finding you have already fixed.\n"
+            + "\n---\n".join(lines[-20:])
+        ) if lines else ""
+    except Exception as e:
+        comment_block = (f"\n\n(Comment thread unavailable: {e}. If this is a fix round, "
+                         "say so in your RESULT line rather than guessing at the defect.)")
+
     return (
         f"You are being dispatched headlessly to work ONE ClickUp task. {stop_rule}\n\n"
         f"Tier: {tier}\n"
         f"ClickUp task: {task['id']}\n"
         f"Title: {task.get('name','')}\n\n"
-        f"Description / Acceptance Criteria:\n{task.get('description','(none)')}\n\n"
+        f"Description / Acceptance Criteria:\n{task.get('description','(none)')}\n"
+        f"{comment_block}\n\n"
         f"You are working in: {resolve_repo_dir(task, hat)}\n\n"
         "Work only within your hat's scope. Stage only your own files (never `git add .`). "
         "Never commit secrets. When done, summarize what you changed and the branch/PR.\n\n"
@@ -772,6 +816,35 @@ def _redact_secrets(text):
     return text, count
 
 
+def _detect_artifact(repo_dir, wt):
+    """Describe real work present in the worktree, or None if there is none.
+
+    MUST be called while the worktree still exists (inside the isolated_worktree `with`).
+    Read-only and exception-safe — a detection failure must never affect routing.
+
+    This exists ONLY to distinguish two cases that were previously identical (both got
+    escalated to the founder): a hat that DID the work but omitted its trailing
+    `RESULT:` line, versus a run that died producing nothing. Exit 0 cannot make that
+    call on its own — task 869eaed5n exited 0 after 8 minutes with empty stdout and no
+    RESULT line — so key it on committed/uncommitted content instead of the exit code.
+    """
+    try:
+        base = default_branch(repo_dir)
+        parts = []
+        st = _git(wt, "status", "--porcelain", check=False)
+        if st.returncode == 0 and st.stdout.strip():
+            parts.append(f"{len([l for l in st.stdout.splitlines() if l.strip()])} "
+                         "uncommitted file(s)")
+        rl = _git(wt, "rev-list", "--count", f"origin/{base}..HEAD", check=False)
+        n = rl.stdout.strip()
+        if rl.returncode == 0 and n.isdigit() and int(n) > 0:
+            parts.append(f"{n} commit(s) ahead of origin/{base}")
+        return ", ".join(parts) or None
+    except Exception as e:
+        log_line(f"  ⚠ artifact detection failed (routing unaffected): {e}")
+        return None
+
+
 def launch_hat(task, hat, timeout_s, live):
     d = resolve_repo_dir(task, hat)   # repo:<tag> override, else hat's default repo
     prompt_file = os.path.join(HATS_DIR, f"{hat}.md")
@@ -820,6 +893,10 @@ def launch_hat(task, hat, timeout_s, live):
         with isolated_worktree(d, task["id"]) as wt:   # defect #7: never the shared checkout
             proc = subprocess.run(cmd, cwd=wt, capture_output=True, text=True,
                                   timeout=timeout_s, stdin=subprocess.DEVNULL, env=hat_env)
+            # Probe for a real artifact BEFORE the worktree is reaped (the `with` exit
+            # removes it). Used only to rescue a run that did the work but omitted its
+            # RESULT line — see the routing block below.
+            artifact = _detect_artifact(d, wt)
         full = proc.stdout or ""
         err = (proc.stderr or "").strip()
         out = full[-4000:]
@@ -847,6 +924,26 @@ def launch_hat(task, hat, timeout_s, live):
         if proc.returncode != 0:
             result = "BLOCKED"
             detail = detail or f"non-zero exit {proc.returncode}"
+        # MISSING-RESULT RESCUE (2026-08-07): a hat that finished the work but forgot its
+        # trailing RESULT line used to be routed to 'to fix' AND @-mention the founder —
+        # 9 such runs by 2026-08-07, a large slice of the escalation flood. If the run
+        # exited 0 AND left a real artifact, treat it as DONE-equivalent and send it to
+        # Atlas review. This does NOT claim the work is correct: 'review' is the
+        # verification gate, so a wrong guess costs one review round, never a false
+        # 'complete'. Deliberately narrow — a non-zero exit or an explicit BLOCKED still
+        # escalates, and no artifact still escalates (that is the silent-death case).
+        if result is None and proc.returncode == 0 and artifact:
+            result = "DONE"
+            detail = (detail or "") + (f" [no RESULT line; inferred from artifact: "
+                                       f"{artifact}]")
+            log_line(f"  ↪ {hat} omitted RESULT but left an artifact ({artifact}) "
+                     f"— routing to review instead of escalating")
+            add_comment(task["id"],
+                        f"⚠️ {hat} produced work ({artifact}) but did NOT emit a "
+                        f"`RESULT:` line. Routing to Atlas review rather than escalating "
+                        f"to the founder. Reviewer: verify the artifact on its merits — "
+                        f"the missing status line is a reporting defect, not evidence "
+                        f"the work is wrong.", hat_name=hat)
         if result in ("DONE", "NOOP"):
             # Both go to 'review' — a hat's DONE artifact AND its NOOP "already shipped"
             # claim must be VERIFIED by Atlas, never waved straight to final review. (A
