@@ -54,6 +54,7 @@ import subprocess
 import sys
 import threading
 import time
+import urllib.parse
 import uuid
 
 import requests
@@ -245,11 +246,19 @@ def add_mention(task_id, text, user_id=None):
 
 
 def add_tag(task_id, tag):
-    return _req("POST", f"{API_BASE}/task/{task_id}/tag/{tag}", headers=HEADERS)
+    # URL-ENCODE the tag: names may contain spaces (e.g. BLOCKED_TAG = "blocked by
+    # founder"). Interpolating raw produced a malformed request path, so the tag either
+    # silently failed to apply or applied under a mangled name — and a block that does
+    # not apply is worse than no block, because the board looks protected.
+    return _req("POST", f"{API_BASE}/task/{task_id}/tag/{urllib.parse.quote(tag)}",
+                headers=HEADERS)
 
 
 def remove_tag(task_id, tag):
-    return _req("DELETE", f"{API_BASE}/task/{task_id}/tag/{tag}", headers=HEADERS)
+    # Encoded for the same reason as add_tag — an un-encoded DELETE would fail to remove
+    # a space-containing tag, leaving a stale block nobody can clear from here.
+    return _req("DELETE", f"{API_BASE}/task/{task_id}/tag/{urllib.parse.quote(tag)}",
+                headers=HEADERS)
 
 
 def get_task(task_id):
@@ -304,6 +313,18 @@ INCONCLUSIVE_MARKER = "DISPATCHER-V2-INCONCLUSIVE"  # e.g. "[DISPATCHER-V2-INCON
                                               # only scans ROUND_MARKER, never PARK_MARKER.
 FOUNDER_TAG = "founder"                       # ClickUp tag added on park so the founder
                                               # can filter parked-needs-intervention tasks
+
+# HARD BLOCK (founder request 2026-08-08). A task carrying this tag is OFF LIMITS to
+# every lane: to-do, review, to-fix, and startup recovery. It is NOT a park (no comment
+# marker, no round cap, no revival via --unpark) — it is a standing founder decision that
+# only the founder removes, by deleting the tag in ClickUp.
+#
+# WHY THIS IS CODE AND NOT JUST A TAG: the only eligibility gate used to be ELIGIBLE_TAG,
+# so a tag whose meaning lived in prose stopped nothing. Task 869dvtam9 (team invitations)
+# was PAUSED BY THE FOUNDER IN ITS COMMENT THREAD and was still armed and dispatched on
+# 2026-08-07, worked, reviewed, and advanced to 'final review' — misrepresenting a paused
+# feature as finished work. Comments are advisory; this gate is not.
+BLOCKED_TAG = "blocked by founder"
 
 
 def _marker_re(marker):
@@ -445,6 +466,10 @@ def dispatchable_hat(task):
 
 
 def is_eligible(task):
+    # Checked FIRST and independently of status/tags: a founder block outranks every
+    # other consideration, including an agent-ready tag someone left behind.
+    if BLOCKED_TAG in tag_names(task):
+        return False, f"'{BLOCKED_TAG}' — founder decision, not dispatchable"
     if task.get("status", {}).get("status", "").lower() != "to do":
         return False, "not 'to do'"
     if ELIGIBLE_TAG not in tag_names(task):
@@ -726,6 +751,15 @@ def build_prompt(task, hat):
         f"Description / Acceptance Criteria:\n{task.get('description','(none)')}\n"
         f"{comment_block}\n\n"
         f"You are working in: {resolve_repo_dir(task, hat)}\n\n"
+        f"FOUNDER-BLOCKED TASKS — STANDING RULE FOR EVERY HAT. If a task carries the "
+        f"ClickUp tag '{BLOCKED_TAG}', do NOT work on it, do NOT merge its branch, and do "
+        f"NOT change its status — even if it looks ready, even if its acceptance criteria "
+        f"are met, and even if you were somehow dispatched onto it. Report BLOCKED and stop. "
+        f"The tag is a standing founder decision (a paused feature, a business reason you "
+        f"cannot see from the code); only the founder removes it. This exists because task "
+        f"869dvtam9 was paused in its comment thread and got worked anyway, which presented "
+        f"a paused feature as finished. The dispatcher now refuses these tasks in every lane, "
+        f"but you must not rely on that: if you notice the tag, stop.\n\n"
         "Work only within your hat's scope. Stage only your own files (never `git add .`). "
         "Never commit secrets. When done, summarize what you changed and the branch/PR.\n\n"
         "DO NOT change the ClickUp status yourself and DO NOT run `orchestrator.py "
@@ -1270,6 +1304,9 @@ def review_lane_once(concurrency, timeout_s, live):
     # REVIEW lane: launch Atlas-as-reviewer (read-only), never the owning hat.
     review_jobs = []
     for t in fetch_tasks_by_status(REVIEW_STATUS):
+        if BLOCKED_TAG in tag_names(t):
+            log_line(f"  🛑 review task {t['id']} is '{BLOCKED_TAG}' — founder decision, not touching it")
+            continue
         if ELIGIBLE_TAG not in tag_names(t):
             continue
         if is_parked(t["id"]):
@@ -1280,6 +1317,9 @@ def review_lane_once(concurrency, timeout_s, live):
     # TO-FIX lane: auto-route back to the OWNING hat to fix (unless parked).
     fix_jobs = []
     for t in fetch_tasks_by_status(TOFIX_STATUS):
+        if BLOCKED_TAG in tag_names(t):
+            log_line(f"  🛑 to-fix task {t['id']} is '{BLOCKED_TAG}' — founder decision, not touching it")
+            continue
         if ELIGIBLE_TAG not in tag_names(t):
             continue
         if is_parked(t["id"]):
@@ -1344,8 +1384,16 @@ def recover_stranded(live):
     launcher reaps any lingering dispatcher child before we start, at THIS point no live
     run exists, so anything 'in progress' + agent-ready is definitionally orphaned and
     safe to requeue."""
+    # A founder-blocked task is skipped here too, and deliberately NOT requeued: moving
+    # its status is itself a state change the founder did not ask for (869dvtam9 was left
+    # in 'final review' on explicit instruction — "just let it there"). Logged loudly so a
+    # blocked task stuck 'in progress' is visible rather than silently stranded.
+    for t in fetch_tasks_by_status("in progress"):
+        if BLOCKED_TAG in tag_names(t):
+            log_line(f"  🛑 stranded task {t['id']} is '{BLOCKED_TAG}' — NOT requeued "
+                     f"(founder owns its state) :: {t.get('name','')[:50]}")
     stranded = [t for t in fetch_tasks_by_status("in progress")
-                if ELIGIBLE_TAG in tag_names(t)]
+                if ELIGIBLE_TAG in tag_names(t) and BLOCKED_TAG not in tag_names(t)]
     if not stranded:
         return
     log_line(f"startup recovery: {len(stranded)} stranded 'in progress' task(s) → 'to do'")
