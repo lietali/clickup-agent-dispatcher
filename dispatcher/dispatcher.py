@@ -137,12 +137,37 @@ ELIGIBLE_TAG = "agent-ready"
 # "temporarily unavailable" / "Stage 2 classifier error" (ClickUp 869e9ahbc),
 # which strands an entire headless run. Sonnet 4.6 is the verified backstop.
 # Only works together with `-p`/--print, which every launch below uses.
-WORKER_MODEL = os.environ.get("HAT_WORKER_MODEL", "claude-sonnet-5[1m]")   # all worker hats
+#
+# WORKER PRIMARY = anthropic-auto-kiro (2026-08-13, founder ruling) — supersedes the
+# "headless = Sonnet 5" line still written in the repo-root CLAUDE.md model policy.
+# LEAVE THIS ID SUFFIX-FREE. Evidence for it is empirical, not a probe: worker runs
+# completed on the bare id 2026-08-13 (marcus 869ehe35r, quinn 869ed9j6e — exit 0,
+# no 503s). 869e9ahbc separately records `anthropic-auto-kiro[1m]` failing 6/6 with
+# HTTP 503 on 2026-08-05. Do not add the suffix without re-testing.
+#
+# ⚠️ UNRESOLVED TENSION — do not build on either half without checking (2026-08-13).
+# model_resolver.py:131 strips /\[\d+[mk]\]$/ BEFORE any model matching, which would
+# make `<id>[1m]` and `<id>` the SAME request — and that cannot be reconciled with a
+# suffixed id failing 6/6 while the bare one works. One of these must be true:
+#   (a) the live gateway differs from the copy read at /opt/data/repos/test/
+#       kiro-gateway (the running service is under /opt/hermes — NOT verified), or
+#   (b) `anthropic-auto-kiro` resolves through an alias path (tests reference
+#       aliases={"auto-kiro": "auto"}) that does not hit line 131, or
+#   (c) the 2026-08-05 503s were transient and time-bound, not suffix-related.
+# CONSEQUENCE FOR THE 869e9ahbc FIX: if the suffix really is stripped, then pinning
+# the classifier via a model-id env override cannot work by changing the suffix —
+# the id must change. That task's proposed experiment should test this FIRST.
+# What IS safe to rely on: adding/removing [1m] is not a way to dodge a flaky id.
+# The only way to take one out of play is to remove it from the chain entirely.
+WORKER_MODEL = os.environ.get("HAT_WORKER_MODEL", "anthropic-auto-kiro")   # all worker hats
 REVIEW_MODEL = os.environ.get("HAT_REVIEW_MODEL", "claude-opus-5[1m]")     # Atlas review lane ONLY
 
 # Fallback chains, tried left to right when the primary is overloaded/unavailable.
+# Sonnet 5 is kept as hop 1 despite the 869e9ahbc flakiness (founder ruling
+# 2026-08-13): it is a capability step above 4.6, and a transient 503 falls straight
+# through to the 4.6 backstop rather than stranding the run.
 WORKER_FALLBACK_MODEL = os.environ.get(
-    "HAT_WORKER_FALLBACK_MODEL", "claude-sonnet-4-6[1m]")
+    "HAT_WORKER_FALLBACK_MODEL", "claude-sonnet-5[1m],claude-sonnet-4-6[1m]")
 # The review lane degrades Opus -> Opus before dropping to Sonnet, so the quality
 # gate keeps an Opus-class reviewer whenever one is available.
 REVIEW_FALLBACK_MODEL = os.environ.get(
