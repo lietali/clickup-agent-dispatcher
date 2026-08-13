@@ -140,25 +140,27 @@ ELIGIBLE_TAG = "agent-ready"
 #
 # WORKER PRIMARY = anthropic-auto-kiro (2026-08-13, founder ruling) — supersedes the
 # "headless = Sonnet 5" line still written in the repo-root CLAUDE.md model policy.
-# LEAVE THIS ID SUFFIX-FREE. Evidence for it is empirical, not a probe: worker runs
-# completed on the bare id 2026-08-13 (marcus 869ehe35r, quinn 869ed9j6e — exit 0,
-# no 503s). 869e9ahbc separately records `anthropic-auto-kiro[1m]` failing 6/6 with
-# HTTP 503 on 2026-08-05. Do not add the suffix without re-testing.
+# ⚠️ NEVER ADD [1m] TO THIS ID — it is an ALIAS, and the suffix BREAKS aliases.
+# THE RULE (founder ruling 2026-08-13): [1m] is valid ONLY on real model ids. On an
+# alias it is fatal. Mechanism, read out of kiro/model_resolver.py resolve():
+#     Layer 0:  resolved = self.aliases.get(external_model, external_model)  # EXACT key
+#     Layer 1:  normalized = normalize_model_name(resolved)                  # strips [1m]
+# The alias lookup is an exact dict-key match on the RAW string and runs BEFORE the
+# suffix is stripped. With MODEL_ALIASES = {"anthropic-auto-kiro": "auto", ...}:
+#   • `anthropic-auto-kiro`     -> exact key hit -> "auto"            -> WORKS
+#   • `anthropic-auto-kiro[1m]` -> NO key match -> strips to the alias NAME, which is
+#     not a real Kiro id -> misses cache + hidden_models -> Layer 4 passes it through
+#     verbatim -> Kiro rejects it. This is the 6/6 HTTP 503 recorded in 869e9ahbc.
+# Two sibling aliases carry the SAME hazard: anthropic-gpt-5.6-sol,
+# anthropic-gpt-5.6-terra (kiro/config.py MODEL_ALIASES).
 #
-# ⚠️ UNRESOLVED TENSION — do not build on either half without checking (2026-08-13).
-# model_resolver.py:131 strips /\[\d+[mk]\]$/ BEFORE any model matching, which would
-# make `<id>[1m]` and `<id>` the SAME request — and that cannot be reconciled with a
-# suffixed id failing 6/6 while the bare one works. One of these must be true:
-#   (a) the live gateway differs from the copy read at /opt/data/repos/test/
-#       kiro-gateway (the running service is under /opt/hermes — NOT verified), or
-#   (b) `anthropic-auto-kiro` resolves through an alias path (tests reference
-#       aliases={"auto-kiro": "auto"}) that does not hit line 131, or
-#   (c) the 2026-08-05 503s were transient and time-bound, not suffix-related.
-# CONSEQUENCE FOR THE 869e9ahbc FIX: if the suffix really is stripped, then pinning
-# the classifier via a model-id env override cannot work by changing the suffix —
-# the id must change. That task's proposed experiment should test this FIRST.
-# What IS safe to rely on: adding/removing [1m] is not a way to dodge a flaky id.
-# The only way to take one out of play is to remove it from the chain entirely.
+# COROLLARY for real ids: [1m] is a NO-OP for routing — `claude-sonnet-5[1m]` and
+# `claude-sonnet-5` are the same request. So the suffix can never be used to dodge a
+# flaky id; the only way to take one out of play is to remove it from the chain.
+# NOTE FOR 869e9ahbc: its proposed fix is a model-id env override for the permission
+# classifier. Per the corollary, changing the SUFFIX cannot work — the id must change.
+# Empirical backing for the bare id: marcus 869ehe35r + quinn 869ed9j6e both completed
+# on it 2026-08-13 (exit 0, no 503s).
 WORKER_MODEL = os.environ.get("HAT_WORKER_MODEL", "anthropic-auto-kiro")   # all worker hats
 REVIEW_MODEL = os.environ.get("HAT_REVIEW_MODEL", "claude-opus-5[1m]")     # Atlas review lane ONLY
 
