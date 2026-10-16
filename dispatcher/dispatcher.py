@@ -1134,6 +1134,73 @@ def parse_result(text):
     return result, detail
 
 
+# A reviewer run that produces NO parseable verdict is an INFRA failure, not a defect
+# in the work under review. Before 2026-10-16 it fell through to the FAIL branch: it
+# consumed a review round, and on the second one it PARKED the task and @-mentioned the
+# founder "please intervene" — pointing him at perfectly good work. Observed repeatedly
+# with `stdout was 1 chars, verdict=UNPARSEABLE` (869ecuyfw rounds 2+3, 1amdve2730k/0j/0b).
+# Retried here with a short backoff; if every attempt comes back empty the task parks as
+# INCONCLUSIVE (which by design does NOT count toward MAX_REVIEW_ROUNDS).
+REVIEW_RETRY_BACKOFF_S = [int(x) for x in
+                          os.environ.get("HAT_REVIEW_RETRY_BACKOFF", "20,60").split(",") if x.strip()]
+
+
+def extract_review_text(stdout):
+    """Pull the reviewer's assistant text out of `claude --output-format json` stdout.
+
+    Returns (text, meta) where meta carries the run diagnostics worth logging
+    (subtype / is_error / num_turns / duration_ms) or {} when stdout was not JSON.
+
+    WHY JSON instead of `--output-format text`: text prints ONLY the final assistant
+    message. If the last turn ends on a tool call, trips a turn limit, or the gateway
+    drops the final message, stdout is a bare "\\n" and the VERDICT: line the reviewer
+    actually wrote is gone — unrecoverable. The JSON envelope carries the same text in
+    `result` plus the reason the run ended, so an empty verdict can be told apart from
+    a failed run. Falls back to the raw stdout when the payload is not JSON (older
+    binary, a crash before the envelope is written), so this can never be the thing
+    that loses a verdict.
+    """
+    raw = stdout or ""
+    try:
+        payload = json.loads(raw)
+    except (ValueError, TypeError):
+        return raw, {}
+    if not isinstance(payload, dict):
+        return raw, {}
+    meta = {k: payload.get(k) for k in
+            ("subtype", "is_error", "num_turns", "duration_ms", "session_id")
+            if payload.get(k) is not None}
+    text = payload.get("result")
+    if not isinstance(text, str):
+        text = ""
+    # Belt and braces: if `result` is empty but the envelope carried the turns, scrape
+    # any assistant text out of them so a VERDICT line in a non-final turn still counts.
+    if not text.strip():
+        chunks = []
+        for msg in (payload.get("messages") or []):
+            if not isinstance(msg, dict):
+                continue
+            content = msg.get("content")
+            if isinstance(content, str):
+                chunks.append(content)
+            elif isinstance(content, list):
+                chunks += [b.get("text", "") for b in content
+                           if isinstance(b, dict) and b.get("type") == "text"]
+        if chunks:
+            text = "\n".join(chunks)
+    return text, meta
+
+
+def _review_attempt(cmd, repo_dir, task_id, timeout_s, env):
+    """One reviewer invocation. Returns (verdict, detail, text, stderr, proc, meta)."""
+    with isolated_worktree(repo_dir, task_id) as wt:   # defect #7: reviewer isolated too
+        proc = subprocess.run(cmd, cwd=wt, capture_output=True, text=True,
+                              timeout=timeout_s, stdin=subprocess.DEVNULL, env=env)
+    text, meta = extract_review_text(proc.stdout)
+    verdict, detail = parse_verdict(text)
+    return verdict, detail, text, (proc.stderr or "").strip(), proc, meta
+
+
 def launch_reviewer(task, timeout_s, live):
     """Launch Atlas read-only to review; dispatcher applies the resulting transition."""
     round_n = get_review_round(task["id"]) + 1
@@ -1151,7 +1218,10 @@ def launch_reviewer(task, timeout_s, live):
         "--settings", READONLY_SETTINGS,          # reviewer is mechanically read-only
         "--permission-mode", "acceptEdits",
         "--disallowedTools", "WebFetch", "Write", "Edit", "MultiEdit", "NotebookEdit",
-        "--output-format", "text",
+        # JSON, not text: `text` prints only the FINAL assistant message, so a run that
+        # ends on a tool call / turn limit / dropped final message yields a bare "\n" and
+        # the VERDICT line is lost for good. See extract_review_text().
+        "--output-format", "json",
     ]
     log_line(f"🔎 ATLAS review round {round_n}/{MAX_REVIEW_ROUNDS} model={REVIEW_MODEL} — "
              f"task {task['id']} :: {task.get('name','')[:55]}")
@@ -1165,21 +1235,86 @@ def launch_reviewer(task, timeout_s, live):
 
     try:
         atlas_env = {**os.environ, "HAT_NAME": "atlas"}   # reviewer comments tagged [atlas]
-        with isolated_worktree(d, task["id"]) as wt:   # defect #7: reviewer isolated too
-            proc = subprocess.run(cmd, cwd=wt, capture_output=True, text=True,
-                                  timeout=timeout_s, stdin=subprocess.DEVNULL, env=atlas_env)
-        out = (proc.stdout or "")
-        rerr = (proc.stderr or "").strip()
-        verdict, detail = parse_verdict(out)
+        # An empty/unparseable reviewer output is an INFRA failure. Retry it in-process
+        # rather than letting it fall through to FAIL — attempts here are invisible to
+        # the round cap, so a flaky reviewer can never cost the work a round.
+        attempts = 1 + len(REVIEW_RETRY_BACKOFF_S)
+        verdict = detail = None
+        out = tail = ""
+        rerr = ""
+        proc = None
+        meta = {}
+        timed_out = 0
+        for i in range(attempts):
+            if i:
+                wait = REVIEW_RETRY_BACKOFF_S[i - 1]
+                log_line(f"  ↻ reviewer attempt {i}/{attempts} produced no verdict "
+                         f"(infra) — retrying in {wait}s (task {task['id']})")
+                time.sleep(wait)
+            try:
+                verdict, detail, out, rerr, proc, meta = _review_attempt(
+                    cmd, d, task["id"], timeout_s, atlas_env)
+            except subprocess.TimeoutExpired:
+                timed_out += 1
+                verdict, detail, out, rerr, proc, meta = None, None, "", "", None, {}
+                log_line(f"  ⏱ reviewer attempt {i + 1}/{attempts} TIMED OUT after "
+                         f"{timeout_s}s (task {task['id']})")
+                continue
+            if meta:
+                log_line(f"     reviewer run: subtype={meta.get('subtype')} "
+                         f"is_error={meta.get('is_error')} turns={meta.get('num_turns')} "
+                         f"duration_ms={meta.get('duration_ms')} stdout={len(out)} chars")
+            if verdict:
+                break
         tail = out[-3500:]
+        rc = proc.returncode if proc is not None else None
         # Same stderr blindness as the worker path (see launch_hat). `tail` feeds every
         # verdict branch below, so appending here covers PASS/FAIL/cap without touching
         # each one. Suppressed on a clean PASS to keep successful reviews noise-free.
-        if rerr and (proc.returncode != 0 or verdict != "PASS"):
+        if rerr and (rc != 0 or verdict != "PASS"):
             tail += (f"\n\n--- stderr (last 1500 chars; stdout was {len(out)} chars, "
                      f"verdict={verdict or 'UNPARSEABLE'}) ---\n{rerr[-1500:]}")
         # Redact secret shapes from Atlas review output too (869ecv66c).
         tail, _rc = _redact_secrets(tail)
+
+        if verdict is None:
+            # EVERY attempt came back without a verdict. This says nothing about the work
+            # under review, so it must not consume a round or escalate as a defect.
+            if timed_out == attempts:
+                # All attempts timed out: leave it in 'review' to be re-picked, exactly
+                # as the single-attempt timeout path always did. No park, no round.
+                add_comment(task["id"],
+                            f"🔎 Atlas review TIMED OUT after {timeout_s}s on all "
+                            f"{attempts} attempt(s) (round {round_n} not counted). "
+                            f"Left in '{REVIEW_STATUS}'.", hat_name="atlas")
+                log_line(f"  ⏱ Atlas review TIMEOUT ×{attempts} task {task['id']}")
+                return "timeout"
+            # Park as INCONCLUSIVE: uses INCONCLUSIVE_MARKER (invisible to
+            # get_review_round) + bracketed PARK_MARKER (so scan_review_lane stops
+            # re-picking it every 120s — the unbounded-loop lesson from the verdict
+            # INCONCLUSIVE path above). Deliberately NO add_mention: an infra failure
+            # is not something the founder can "intervene" on, and those pings were
+            # the bulk of the escalation noise this fix exists to remove.
+            add_comment(task["id"],
+                        f"🔎 Atlas auto-review: reviewer returned NO VERDICT after "
+                        f"{attempts} attempt(s) — this is an INFRA failure of the review "
+                        f"harness, NOT a defect in the work. Round {round_n} was NOT "
+                        f"counted and the work has NOT been judged. PARKING as "
+                        f"INCONCLUSIVE so it is not re-picked every poll — revive with "
+                        f"--unpark once the reviewer is healthy. "
+                        f"(stdout {len(out)} chars"
+                        + (f", subtype={meta.get('subtype')}" if meta.get("subtype") else "")
+                        + (f", is_error={meta.get('is_error')}" if meta.get("is_error") is not None else "")
+                        + (f", turns={meta.get('num_turns')}" if meta.get("num_turns") is not None else "")
+                        + (f", exit {rc}" if rc not in (None, 0) else "")
+                        + (f", {timed_out} attempt(s) timed out" if timed_out else "")
+                        + f") [{INCONCLUSIVE_MARKER}:{round_n}] [{PARK_MARKER}]\n\n{tail}",
+                        hat_name="atlas")
+            add_tag(task["id"], FOUNDER_TAG)   # filterable, but no "please intervene" ping
+            log_line(f"  ⚠ Atlas NO VERDICT after {attempts} attempt(s) — infra, PARKED "
+                     f"as INCONCLUSIVE (round NOT counted) task {task['id']}")
+            return "no-verdict"
+
         if verdict == "PASS":
             add_comment(task["id"],
                         f"🔎 Atlas auto-review round {round_n}: PASS → final review. "
@@ -1221,7 +1356,10 @@ def launch_reviewer(task, timeout_s, live):
                         "the auto-review cap. Please review manually and --unpark when resolved.")
             log_line(f"  ⚠ Atlas INCONCLUSIVE round {round_n} — PARKED (not cap) → founder (task {task['id']})")
             return "inconclusive"
-        # FAIL (or unparseable verdict → treat as FAIL, safer than passing)
+        # FAIL — a REAL verdict only. An unparseable/empty reviewer output no longer
+        # reaches here (it returns "no-verdict" above); it used to be funnelled into
+        # this branch as "safer than passing", which quietly turned every reviewer
+        # infra failure into a defect against the work and escalated it to the founder.
         if round_n >= MAX_REVIEW_ROUNDS:
             # Marker comment (plain) — carries ROUND/PARK markers parsed from comment_text.
             add_comment(task["id"],
@@ -1246,6 +1384,9 @@ def launch_reviewer(task, timeout_s, live):
         log_line(f"  ✗ Atlas FAIL round {round_n} → {TOFIX_STATUS} (task {task['id']})")
         return "fail"
     except subprocess.TimeoutExpired:
+        # BACKSTOP ONLY. Per-attempt timeouts are caught inside the retry loop (which
+        # reports them via the no-verdict path); this catches a timeout raised outside
+        # an attempt, e.g. in isolated_worktree setup. Never counts a round.
         add_comment(task["id"], f"🔎 Atlas review TIMED OUT after {timeout_s}s (round {round_n}). Left in '{REVIEW_STATUS}'.", hat_name="atlas")
         log_line(f"  ⏱ Atlas review TIMEOUT task {task['id']}")
         return "timeout"
