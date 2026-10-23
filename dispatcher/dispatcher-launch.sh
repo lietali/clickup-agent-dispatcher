@@ -47,7 +47,14 @@ fi
 # piped to `tee` — if it's mid-cycle it can poll once more and race the fresh process
 # (double-launching e.g. an Atlas review). Kill it and WAIT for it to actually exit so
 # only one dispatcher ever polls. Matches by the exact script path (not a broad pkill).
-DISP_PAT="python.*$DISP --live"
+#
+# ANCHORED on the venv python path (fix 2026-10-16, Hermes). The old pattern
+# "python.*$DISP --live" also matched the TMUX SERVER process: the server keeps the
+# cmdline of the client that started it ("tmux new-session -d -s dispatcher ... python
+# .../dispatcher.py --live ..."), plus the "sh -c" wrapper. So every dispatcher restart
+# SIGTERMed the whole tmux server and closed every other session on it (Leo/Quinn hat
+# windows died at the 17:34 restart). "^$VENV $DISP --live" only matches the python process.
+DISP_PAT="^$VENV $DISP --live"
 if pgrep -f "$DISP_PAT" >/dev/null 2>&1; then
   echo "dispatcher-launch: reaping lingering dispatcher process before restart"
   pkill -TERM -f "$DISP_PAT" 2>/dev/null || true
@@ -59,6 +66,6 @@ if pgrep -f "$DISP_PAT" >/dev/null 2>&1; then
 fi
 
 tmux new-session -d -s "$SESSION" \
-  "HOME=$HAT_HOME GIT_TERMINAL_PROMPT=0 $VENV $DISP --live --review-lane --interval $INTERVAL --concurrency $CONCURRENCY --timeout $TIMEOUT 2>&1 | tee -a $LOG"
+  "HOME=$HAT_HOME PATH=/opt/data/.local/bin:/opt/data/home/.local/bin:/usr/local/bin:/usr/bin:/bin GIT_TERMINAL_PROMPT=0 $VENV $DISP --live --review-lane --interval $INTERVAL --concurrency $CONCURRENCY --timeout $TIMEOUT 2>&1 | tee -a $LOG"
 echo "dispatcher-launch: started '$SESSION' (--live --review-lane interval=$INTERVAL concurrency=$CONCURRENCY timeout=$TIMEOUT)"
 exit 0

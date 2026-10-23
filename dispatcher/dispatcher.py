@@ -162,7 +162,7 @@ ELIGIBLE_TAG = "agent-ready"
 # Empirical backing for the bare id: marcus 869ehe35r + quinn 869ed9j6e both completed
 # on it 2026-08-13 (exit 0, no 503s).
 WORKER_MODEL = os.environ.get("HAT_WORKER_MODEL", "anthropic-auto-kiro")   # all worker hats
-REVIEW_MODEL = os.environ.get("HAT_REVIEW_MODEL", "claude-opus-5[1m]")     # Atlas review lane ONLY
+REVIEW_MODEL = os.environ.get("HAT_REVIEW_MODEL", "claude-opus-5-5[1m]")   # Atlas review lane ONLY (2026-10-16: opus-5 2.2x -> opus-5-5 2.0x Kiro credits, Ali)
 
 # Fallback chains, tried left to right when the primary is overloaded/unavailable.
 # Sonnet 5 is kept as hop 1 despite the 869e9ahbc flakiness (founder ruling
@@ -174,6 +174,29 @@ WORKER_FALLBACK_MODEL = os.environ.get(
 # gate keeps an Opus-class reviewer whenever one is available.
 REVIEW_FALLBACK_MODEL = os.environ.get(
     "HAT_REVIEW_FALLBACK_MODEL", "claude-opus-4-8[1m],claude-sonnet-4-6[1m]")
+
+# Per-hat writer model (founder ruling 2026-10-17, after the blind A/B + Atlas review
+# test): Marcus writes copy on GPT-5.6 Luna. Luna's first drafts broke more style rules
+# than Opus 5.5, but it fixed them in one round both times and costs far less per token.
+# Every other hat stays on WORKER_MODEL. Bare id: the gateway passes it through to Kiro
+# (it is not in the gateway's alias table); Claude Code warns "unrecognized_model" but runs.
+HAT_MODEL_OVERRIDES = {
+    "marcus": os.environ.get("HAT_MARCUS_MODEL", "gpt-5.6-luna"),
+}
+
+
+def worker_model_for(hat):
+    return HAT_MODEL_OVERRIDES.get(hat, WORKER_MODEL)
+
+
+# Self-review (founder ruling 2026-10-17): after a copy hat finishes its FIRST write, the
+# same model reviews the work with the exact Atlas review prompt, read-only. On FAIL the
+# hat gets ONE fix pass before Atlas sees it. Goal: stop paying an Opus round for mistakes
+# the writer can catch itself (length, question count, placeholder links). Runs once per
+# task (marker below); never consumes an Atlas round (no ROUND_MARKER); a no-verdict or
+# crashed self-review is skipped, never blocks the task.
+SELF_REVIEW_HATS = {"marcus"}
+SELF_REVIEW_MARKER = "DISPATCHER-SELF-REVIEW"
 
 # hat launcher name -> tier. atlas (orchestrator) is intentionally NOT dispatchable
 # (it plans/delegates, never implements).
@@ -906,26 +929,108 @@ def _detect_artifact(repo_dir, wt):
         return None
 
 
-def launch_hat(task, hat, timeout_s, live):
-    d = resolve_repo_dir(task, hat)   # repo:<tag> override, else hat's default repo
-    prompt_file = os.path.join(HATS_DIR, f"{hat}.md")
-    settings = settings_for(hat)
-    disallowed = disallowed_tools_for(hat)
-    prompt = build_prompt(task, hat)
+def _self_reviewed(task_id):
+    """True once a self-review marker is on the thread. Fail-closed: if comments can't be
+    read, report True so a flaky ClickUp call can never cause a second self-review."""
+    rx = _marker_re(SELF_REVIEW_MARKER)
+    try:
+        return any(rx.search(c.get("comment_text", "") or "") for c in get_comments(task_id))
+    except Exception:
+        return True
 
-    cmd = [
+
+def _run_hat_proc(cmd, wt, timeout_s, env):
+    """Seam for tests: the fix-pass subprocess."""
+    return subprocess.run(cmd, cwd=wt, capture_output=True, text=True,
+                          timeout=timeout_s, stdin=subprocess.DEVNULL, env=env)
+
+
+SELF_FIX_PREAMBLE = (
+    "SELF-REVIEW FIX PASS. You already did this task and pushed a branch (see your report "
+    "in the comment thread). Your own self-review, run with the same prompt the Atlas "
+    "reviewer uses, FAILED it. The findings are the newest comment in the thread. Fix ONLY "
+    "those findings, on the SAME branch, commit and push. Do not rewrite anything else. "
+    "Re-run the style guide's pre-publish checklist before you push.\n\n")
+
+
+def self_review_and_fix(task, hat, repo_dir, timeout_s):
+    """Writer model reviews its own work with the exact Atlas prompt (read-only), then gets
+    ONE fix pass on FAIL. Returns a short label for the run log. Never raises: any failure
+    here just hands the original work to Atlas, which reviews it as normal."""
+    model = worker_model_for(hat)
+    tag = f"[{SELF_REVIEW_MARKER}:1]"
+    try:
+        prompt = build_review_prompt(task, get_review_round(task["id"]) + 1)
+        cmd = ["claude", "-p", prompt,
+               "--model", model, "--fallback-model", WORKER_FALLBACK_MODEL,
+               "--append-system-prompt-file", ATLAS_PROMPT_FILE,
+               "--settings", READONLY_SETTINGS, "--permission-mode", "acceptEdits",
+               "--disallowedTools", "WebFetch", "Write", "Edit", "MultiEdit", "NotebookEdit",
+               "--output-format", "json"]
+        env = {**os.environ, "HAT_NAME": hat}
+        try:
+            verdict, detail, text, _err, _p, _meta = _review_attempt(
+                cmd, repo_dir, task["id"], timeout_s, env)
+        except subprocess.TimeoutExpired:
+            verdict, detail, text = None, f"timed out after {timeout_s}s", ""
+        tail, _ = _redact_secrets((text or "")[-3500:])
+
+        if verdict != "FAIL":
+            # PASS, INCONCLUSIVE or no verdict: hand to Atlas unchanged. Atlas is the gate,
+            # so a self-PASS changes nothing about what Atlas checks.
+            add_comment(task["id"],
+                        f"🪞 {hat} self-review ({model}, Atlas prompt): "
+                        f"{verdict or 'NO VERDICT'}{' — ' + detail if detail else ''}. "
+                        f"Handing to Atlas. Not an Atlas round. {tag}", hat_name=hat)
+            return f"self-review {verdict or 'no-verdict'} -> Atlas"
+
+        add_comment(task["id"],
+                    f"🪞 {hat} self-review ({model}, Atlas prompt): FAIL — {detail}. "
+                    f"One fix pass before Atlas. Not an Atlas round. {tag}\n\n{tail}",
+                    hat_name=hat)
+        fix_cmd = _hat_cmd(hat, SELF_FIX_PREAMBLE + build_prompt(task, hat))
+        with isolated_worktree(repo_dir, task["id"]) as wt:
+            proc = _run_hat_proc(fix_cmd, wt, timeout_s, {**os.environ, "HAT_NAME": hat})
+        result, rdetail = parse_result(proc.stdout or "")
+        report, _ = _redact_secrets(
+            f"🪞 {hat} self-review fix pass — exit {proc.returncode}, RESULT={result or 'MISSING'}"
+            f"{' — ' + rdetail if rdetail else ''}. Handing to Atlas.\n\n"
+            f"{(proc.stdout or '')[-3000:]}")
+        add_comment(task["id"], report, hat_name=hat)
+        return f"self-review FAIL -> fix pass RESULT={result or 'MISSING'} -> Atlas"
+    except subprocess.TimeoutExpired:
+        add_comment(task["id"], f"🪞 {hat} self-review fix pass TIMED OUT after {timeout_s}s. "
+                    f"Handing the first version to Atlas. {tag}", hat_name=hat)
+        return "self-review fix pass timeout -> Atlas"
+    except Exception as e:  # never let the self-check strand a finished task
+        with contextlib.suppress(Exception):
+            add_comment(task["id"], f"🪞 {hat} self-review skipped (error: {e}). "
+                        f"Handing to Atlas. {tag}", hat_name=hat)
+        return f"self-review error ({e}) -> Atlas"
+
+
+def _hat_cmd(hat, prompt):
+    """The headless worker invocation. One builder for the first run AND the self-review
+    fix pass, so the two can never drift apart."""
+    return [
         "claude", "-p", prompt,
-        "--model", WORKER_MODEL,          # pinned: every worker hat, both tiers (2026-07-25)
+        "--model", worker_model_for(hat),   # per-hat override (marcus -> Luna), else WORKER_MODEL
         "--fallback-model", WORKER_FALLBACK_MODEL,   # survives a flaky primary (869e9ahbc)
-        "--append-system-prompt-file", prompt_file,
-        "--settings", settings,
+        "--append-system-prompt-file", os.path.join(HATS_DIR, f"{hat}.md"),
+        "--settings", settings_for(hat),
         "--permission-mode", "acceptEdits",
-        "--disallowedTools", *disallowed,
+        "--disallowedTools", *disallowed_tools_for(hat),
         "--output-format", "text",
     ]
+
+
+def launch_hat(task, hat, timeout_s, live):
+    d = resolve_repo_dir(task, hat)   # repo:<tag> override, else hat's default repo
+    prompt = build_prompt(task, hat)
+    cmd = _hat_cmd(hat, prompt)
     tier = "HIGH-RISK" if hat in HIGH_RISK else "LOW-RISK"
     # Model goes in the run log so "which model worked this task" is answerable later.
-    log_line(f"▶ {hat} ({tier}) model={WORKER_MODEL} task {task['id']} :: {task.get('name','')[:60]}")
+    log_line(f"▶ {hat} ({tier}) model={worker_model_for(hat)} task {task['id']} :: {task.get('name','')[:60]}")
 
     if not live:
         # Derived from the ACTUAL cmd list (prompt redacted) rather than hand-built,
@@ -1016,6 +1121,12 @@ def launch_hat(task, hat, timeout_s, live):
                             f"ℹ️ {hat} reports NOOP (already shipped / nothing to do"
                             f"{' — ' + detail if detail else ''}). Sending to Atlas review "
                             "to VERIFY the claim before final review.")
+            # Self-review (2026-10-17): copy hats check their own FIRST write with the
+            # Atlas prompt and get one fix pass before Atlas. Once per task, never on a
+            # fix round (the marker is already on the thread), never blocks routing.
+            if result == "DONE" and hat in SELF_REVIEW_HATS and not _self_reviewed(task["id"]):
+                log_line(f"  🪞 {hat} task {task['id']}: "
+                         f"{self_review_and_fix(task, hat, d, timeout_s)}")
             set_status(task["id"], REVIEW_STATUS)
             dest = "review" + (" (noop claim — Atlas will verify)" if result == "NOOP" else "")
         else:  # BLOCKED or missing RESULT line
@@ -1094,10 +1205,54 @@ def build_review_prompt(task, round_n):
         "  • If you cannot read a required piece of evidence (e.g. comment thread "
         "unavailable, ssh denied, tool permission error), you MUST NOT fail for its "
         "absence. Use INCONCLUSIVE and name exactly what you could not check.\n\n"
+        # Critical-only + proof-required rule (founder, 2026-10-16). Open-ended "find
+        # bugs" reviews always produce findings, which burns rounds and credits.
+        "STEP 2b — CRITICAL ISSUES ONLY, EACH WITH PROOF.\n"
+        "  Report ONLY critical issues. Critical means one of:\n"
+        "    - an Acceptance Criterion is not met;\n"
+        "    - the change breaks existing behaviour, the build, or the tests;\n"
+        "    - a security hole, an exposed secret, or data loss/corruption;\n"
+        "    - a wrong money result (billing, credits, plan limits, payouts);\n"
+        "    - for content/copy: a false claim about the product, a broken link or "
+        "route, or frontmatter that breaks the page or its publish date.\n"
+        "  NOT critical (do not report at all): style, naming, wording preferences, "
+        "refactors, 'would be nice' tests, and hypothetical edge cases you cannot "
+        "reproduce.\n"
+        "  Every finding MUST carry at least one proof:\n"
+        "    (1) a failing test: test name, the command you ran, and the failure output;\n"
+        "    (2) an exact file:line with the offending code or text quoted;\n"
+        "    (3) a reproduction: concrete steps or a read-only command, with the observed "
+        "result vs the expected result.\n"
+        "  A finding without proof is DROPPED: do not mention it, do not fail for it.\n"
+        "  Format each finding as: [n] <what is wrong> | proof: <test / file:line / "
+        "repro> | fix: <one line>.\n\n"
+        # Copy exception (founder, 2026-10-16): for reader-facing prose, AI slop and
+        # generic content ARE critical. Proof is still required (quoted file:line).
+        "STEP 2c — COPY EXCEPTION: AI SLOP IS CRITICAL.\n"
+        "  Applies when the deliverable includes reader-facing prose (blog posts under "
+        "content/**, landing/marketing copy, emails, social posts). For that prose, the "
+        "following ARE critical issues, even though wording is otherwise out of scope:\n"
+        "    - AI stock phrases and openers, e.g. 'Every X knows the feeling', \"Here's the "
+        "thing\", 'In today's fast-paced world', 'Let's dive in', 'game-changer', 'unlock', "
+        "'seamless', 'the harsh/cruel reality', 'where X go to die', 'It's not just X, it's "
+        "Y', 'at the end of the day', 'In conclusion';\n"
+        "    - em dash overuse: more than 1 em dash (—) per 300 words of body text "
+        "(proof: the grep -o '—' <file> | wc -l count and the word count);\n"
+        "    - generic passages: a paragraph that could sit unchanged on any competitor's "
+        "blog, with no concrete number, named example, product fact, or cited source;\n"
+        "    - unsourced statistics, or invented anecdotes and quotes presented as real;\n"
+        "    - filler patterns repeated across the piece (rhetorical-question openers, "
+        "triple lists in every paragraph, a recap that restates the intro).\n"
+        "  Proof for each: the file:line and the exact quoted text. Fail the copy when "
+        "there are 3 or more distinct slop instances, when the em dash limit is exceeded, "
+        "or when any full section is generic. Fewer instances: list them as fixes but "
+        "do not fail for them alone.\n"
+        "  If scepteriq-landing/docs/seo/style-guide.md exists on the reviewed ref, read it "
+        "and treat its rules as part of this gate.\n\n"
         "STEP 3 — VERDICT. End your reply with EXACTLY one machine-readable verdict "
         "line, nothing after it:\n"
-        "  VERDICT: PASS   (every AC met, work is correct)\n"
-        "  VERDICT: FAIL — <one-line defect summary>   (a real AC is unmet or work is wrong)\n"
+        "  VERDICT: PASS   (no critical issue with proof; every AC met)\n"
+        "  VERDICT: FAIL — <one-line defect summary>   (at least one critical issue WITH proof)\n"
         "  VERDICT: INCONCLUSIVE — <what could not be checked>   (needed evidence unreadable)\n"
         "INCONCLUSIVE does NOT count toward the review-round cap. The dispatcher routes "
         "it to the founder for manual review. Use it for genuine capability gaps only — "
