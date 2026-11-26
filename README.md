@@ -6,8 +6,8 @@ I built it between June and October 2026 to develop ScepterIQ, an AI voice recep
 
 ## Results (July to October 2026)
 
-- 197 headless agent sessions on 101 distinct ClickUp tasks
-- 165 review rounds by an independent, read-only reviewer
+- 196 live headless agent runs on 100 distinct ClickUp tasks (dry runs excluded)
+- 165 review rounds by an independent, read-only reviewer: 54 passed, 99 sent back for fixes, 10 inconclusive
 - Permission guard regression suite: 267 cases (116 allow, 151 block), all passing (`dispatcher/test_agent_guard.sh`)
 
 ## How it works
